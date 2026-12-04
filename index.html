@@ -471,6 +471,8 @@ select.field-input{cursor:pointer}
     <div id="ev-total" style="font-size:15px;font-weight:600;font-family:var(--mono);text-align:right;padding:8px 0;border-top:2px solid var(--border);margin-bottom:12px"></div>
     <div class="field-label" style="margin-bottom:6px">Procedência dos ovos</div>
     <div id="ev-procedencia" style="margin-bottom:14px"></div>
+    <div class="field-label" style="margin-bottom:6px">Empenhos vinculados (custo de embalagem)</div>
+    <div id="ev-empenhos" style="margin-bottom:14px"></div>
     <div class="modal-actions">
       <button class="modal-btn modal-btn-cancel" onclick="closeModal('modal-edit-venda')">Cancelar</button>
       <button class="modal-btn modal-btn-save" onclick="salvarEdicaoVenda()">Salvar alterações</button>
@@ -614,7 +616,7 @@ const supa={
         let msg=text;
         try{const j=JSON.parse(text);msg=j.message||j.hint||j.details||text;}catch(e){}
         console.error('Supabase error ['+method+' '+path+']:',msg);
-        if(!msg.includes('does not exist'))toast('Erro Supabase: '+msg.slice(0,80),true);
+        if(!msg.includes('does not exist')&&!(path.indexOf('mudas')===0&&msg.includes('schema cache')))toast('Erro Supabase: '+msg.slice(0,80),true);
         return null;
       }
       return text?JSON.parse(text):[];
@@ -739,7 +741,7 @@ async function loadAll(){
     supa.getAll('tarefas_execucoes?order=data_conclusao.desc'),
     supa.getAll('lembretes?order=created_at.desc'),
   ]);
-  const[perms,formula_db,clientes_db,forn_db,desp_db,sal_db,proc_db,func_db,entd_db,saidasAbate_db]=await Promise.all([
+  const[perms,formula_db,clientes_db,forn_db,desp_db,sal_db,proc_db,func_db,entd_db,saidasAbate_db,mudas_db,vinc_db]=await Promise.all([
     supa.get('nivel_permissoes?order=nivel.asc'),
     supa.get('formula_racao?tipo=eq.Postura&order=ingrediente.asc'),
     supa.get('clientes?order=nome.asc'),
@@ -750,6 +752,8 @@ async function loadAll(){
     supa.get('funcionarios?order=nome_completo.asc'),
     supa.getAll('entreposto_diario?order=data.desc'),
     supa.get('saidas_abate?order=data.desc'),
+    supa.get('mudas?order=created_at.desc'),
+    supa.getAll('empenho_vinculos?order=id.asc'),
   ]);
   // lote_documentos carregado sob demanda ao abrir detalhes do lote
   if(aves&&aves.length){aves.forEach(g=>{avesReais[g.galpao_id]=g.aves_atuais;});LS.set('g_aves',avesReais);}
@@ -773,6 +777,8 @@ async function loadAll(){
   if(forn_db)fornecedoresC=forn_db;
   if(entd_db)entrepostoDiarioC=entd_db;
   if(saidasAbate_db)saidasAbateC=saidasAbate_db;
+  if(mudas_db!==null)mudasC=mudas_db;
+  if(vinc_db!==null)empenhoVinculosC=vinc_db;
   if(perms){perms.forEach(p=>{if(!nivelPermissoes[p.nivel])nivelPermissoes[p.nivel]={};nivelPermissoes[p.nivel][p.aba]=p.permitido;});}
   setSS('online');
   buildTabsForUser();
@@ -817,18 +823,310 @@ async function _carregarDadosPesadosBackground(){
   }
 }
 
+// =============================================
+// MUDA — planejamento, execução (agenda) e relatórios
+// Esquema real da granja (dia 1 = primeiro dia sem ração, o dia em que a ração de postura acabou):
+//   dias 1 a 7: sem ração (calcário nos cochos)
+//   abastece ração de crescimento nos dias 8, 11, 14, 17, 20 (pula 2 dias) e 22, 24, 26, 28, 30 (pula 1 dia)
+//   dia 31: dia pulado e a muda acaba | dia 32: volta a ração de postura
+// Quantidade por abastecimento: aves do dia x 110 g (valor APROXIMADO — na prática sempre se coloca a mais).
+// A agenda NÃO é gravada: é calculada a partir do dia 1 (para mudar o esquema basta mudar as constantes abaixo).
+// Tabela: mudas (status: planejada -> andamento -> concluida | cancelada). Ração do silo é ligada à muda por
+// fabricacao_racao.muda_id (marcado na fabricação).
+// =============================================
+const MUDA_ABASTECE=[8,11,14,17,20,22,24,26,28,30];
+const MUDA_DIA_FIM=31;
+const MUDA_KG_AVE=0.110;
+const MUDA_DIAS_POSTURA=45;
+
+function _mIso(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function _mAdd(iso,n){const p=String(iso).slice(0,10).split('-');return _mIso(new Date(parseInt(p[0]),parseInt(p[1])-1,parseInt(p[2])+n));}
+function _mHoje(){return _mIso(new Date());}
+function _mDiff(a,b){const pa=String(a).slice(0,10).split('-'),pb=String(b).slice(0,10).split('-');return Math.round((Date.UTC(+pb[0],+pb[1]-1,+pb[2])-Date.UTC(+pa[0],+pa[1]-1,+pa[2]))/86400000);}
+function _mFmt(iso){return iso?fmtD(iso):'-';}
+function _mKg(v){return Math.round(v||0).toLocaleString('pt-BR');}
+function _mBRtoISO(dr){const p=String(dr||'').split('/');return p.length===3?p[2]+'-'+p[1].padStart(2,'0')+'-'+p[0].padStart(2,'0'):'';}
+function _mMoeda(v){return 'R$ '+(parseFloat(v)||0).toLocaleString('pt-BR',{minimumFractionDigits:2});}
+
+function mudaAgenda(inicioIso){
+  const out=[];
+  for(let n=1;n<=MUDA_DIA_FIM;n++){
+    out.push({dia:n,data:_mAdd(inicioIso,n-1),tipo:MUDA_ABASTECE.includes(n)?'abastece':(n===MUDA_DIA_FIM?'fim':'sem')});
+  }
+  return out;
+}
+function mudaAbertaDoLote(loteId){return mudasC.find(m=>m.lote_id===loteId&&(m.status==='planejada'||m.status==='andamento'))||null;}
+function mudaAbertaDoGalpao(gid){const lote=lotesC.find(l=>l.galpao_id===gid&&l.status==='ativo');return lote?mudaAbertaDoLote(lote.id):null;}
+function mudaUltimaConcluida(loteId){return mudasC.filter(m=>m.lote_id===loteId&&m.status==='concluida').sort((a,b)=>String(b.data_inicio||'').localeCompare(String(a.data_inicio||'')))[0]||null;}
+function mudaInicioRef(m){return m.data_inicio||m.data_prevista_inicio||null;}
+function mudaVoltaPostura(m){const ref=mudaInicioRef(m);return ref?_mAdd(ref,parseInt(m.dias_ate_postura||MUDA_DIAS_POSTURA)):null;}
+// Período REAL da muda (dia 1 a dia 31) — só existe depois de iniciada. Usado para marcar/separar nos relatórios.
+function mudaPeriodo(m){
+  if(!m||!m.data_inicio||(m.status!=='andamento'&&m.status!=='concluida'))return null;
+  return{ini:String(m.data_inicio).slice(0,10),fim:_mAdd(m.data_inicio,MUDA_DIA_FIM-1)};
+}
+function mudaDoDia(gid,iso){
+  if(!iso)return null;
+  return mudasC.find(m=>{if(m.galpao_id!==gid)return false;const p=mudaPeriodo(m);return p&&iso>=p.ini&&iso<=p.fim;})||null;
+}
+function mudaCalcPlano(aves,margemPct){
+  const kgAb=(aves||0)*MUDA_KG_AVE;
+  const total=kgAb*MUDA_ABASTECE.length;
+  const totalM=total*(1+(parseFloat(margemPct)||0)/100);
+  const f=getFormulaTipo('Crescimento');
+  const pesoMist=Object.entries(f).filter(([n])=>n!=='Corante').reduce((a,[,q])=>a+(parseFloat(q)||0),0);
+  return{kgAb,total,totalM,pesoMist,misturas:pesoMist>0?Math.ceil(totalM/pesoMist):null};
+}
+function mudaFabricadoKg(m){return racaoCache.filter(r=>r.muda_id===m.id).reduce((a,r)=>a+(parseFloat(r.peso_total_kg)||0),0);}
+function mudaCustoRacao(m){return racaoCache.filter(r=>r.muda_id===m.id).reduce((a,r)=>a+(parseFloat(r.valor_mistura||0)*parseFloat(r.num_misturas||1)),0);}
+
+// O que fazer hoje, numa muda em andamento
+function _mudaHojeInfo(m,gid){
+  const kg=_mKg((avesReais[gid]??0)*MUDA_KG_AVE);
+  const n=_mDiff(m.data_inicio,_mHoje())+1;
+  const ag=mudaAgenda(m.data_inicio);
+  const prox=ag.find(x=>x.dia>n&&x.tipo==='abastece')||null;
+  if(n<1)return{n,txt:'A muda começa em '+_mFmt(m.data_inicio)+'.',prox:ag.find(x=>x.tipo==='abastece')};
+  if(n>MUDA_DIA_FIM)return{n,txt:'Muda concluída — ração de postura normal.',fim:true};
+  const it=ag[n-1];
+  if(it.tipo==='abastece')return{n,txt:'Hoje: abastecer ≈ '+kg+' kg de ração de crescimento.',prox};
+  if(it.tipo==='fim')return{n,txt:'Hoje: dia pulado — a muda acaba. Amanhã volta a ração de postura.'};
+  return{n,txt:n===1?'Hoje (dia 1): sem ração — colocar calcário nos cochos.':'Hoje: sem ração (calcário nos cochos).',prox};
+}
+
+function _irParaLote(gid,loteId){
+  setTab('postura');
+  renderPosturaTab('galpoes');
+  setTimeout(()=>renderDetail(gid,loteId),80);
+}
+function _mudaRefresh(gid,loteId){
+  renderAlerts();
+  const dv=document.getElementById('galpao-detail-view');
+  if(dv&&dv.style.display==='block'&&viewGalpaoId===gid)renderDetail(gid,loteId);
+}
+
+// Modal genérico (mesmo padrão visual dos outros modais criados por código)
+function _mudaModal(titulo,bodyHtml,okTxt,onOk){
+  const ov=document.createElement('div');ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:199;display:flex;align-items:center;justify-content:center;padding:12px';
+  const box=document.createElement('div');box.style.cssText='background:var(--card);border-radius:16px;padding:20px;width:100%;max-width:480px;max-height:90vh;overflow-y:auto;box-shadow:var(--shadow)';
+  box.innerHTML='<div style="font-weight:600;font-size:16px;margin-bottom:12px">'+titulo+'</div>'+bodyHtml
+    +'<div style="display:flex;gap:8px;margin-top:14px"><button class="modal-btn modal-btn-cancel" id="mm-cancel">Cancelar</button><button class="modal-btn modal-btn-save" id="mm-ok">'+okTxt+'</button></div>';
+  ov.appendChild(box);document.body.appendChild(ov);
+  const close=()=>{if(ov.parentNode)ov.parentNode.removeChild(ov);};
+  box.querySelector('#mm-cancel').onclick=close;
+  const okBtn=box.querySelector('#mm-ok');
+  okBtn.onclick=async()=>{
+    if(okBtn.disabled)return;okBtn.disabled=true;
+    try{const r=await onOk();if(r!==false)close();}finally{okBtn.disabled=false;}
+  };
+  return{close,box};
+}
+
+// ── Planejar / editar plano ───────────────────────────────────────────────
+function abrirModalPlanejarMuda(gid,loteId,mudaId){
+  const g=GALPOES.find(x=>x.id===gid);
+  const lote=lotesC.find(l=>l.id===loteId);if(!g||!lote)return;
+  const m=mudaId?mudasC.find(x=>x.id===mudaId):null;
+  if(!m&&mudaAbertaDoLote(loteId)){toast('Este lote já tem uma muda planejada ou em andamento.',true);return;}
+  const aves=avesReais[gid]??0;
+  const body='<div class="field-group"><div class="field-label">Aves atuais do galpão</div><div style="font-family:var(--mono);font-weight:600;padding:4px 0">'+aves.toLocaleString('pt-BR')+'</div></div>'
+    +'<div class="field-group"><div class="field-label">Data de início prevista (dia 1 — primeiro dia sem ração)</div><input class="field-input" id="mm-ini" type="date" value="'+(m&&m.data_prevista_inicio?String(m.data_prevista_inicio).slice(0,10):'')+'"></div>'
+    +'<div class="field-row"><div class="field-group"><div class="field-label">Margem de segurança (%)</div><input class="field-input" id="mm-marg" type="number" min="0" step="1" value="'+(m?(m.margem_pct??10):10)+'"></div>'
+    +'<div class="field-group"><div class="field-label">Dias até voltar a botar</div><input class="field-input" id="mm-dias" type="number" min="1" step="1" value="'+(m?(m.dias_ate_postura||MUDA_DIAS_POSTURA):MUDA_DIAS_POSTURA)+'"></div></div>'
+    +'<div id="mm-prev" style="font-size:12px;font-family:var(--mono);background:var(--bg);border-radius:10px;padding:10px;margin:6px 0"></div>'
+    +'<div class="field-group"><div class="field-label">Observações</div><textarea class="field-input" id="mm-obs" placeholder="Opcional">'+(m&&m.obs?String(m.obs).replace(/</g,'&lt;'):'')+'</textarea></div>';
+  const mod=_mudaModal((m?'Editar plano da muda':'Planejar muda')+' — '+g.nome,body,'Salvar plano',async()=>{
+    const q=id=>mod.box.querySelector('#'+id).value;
+    const ini=q('mm-ini')||null;const marg=parseFloat(q('mm-marg'));const dias=parseInt(q('mm-dias'));
+    if(isNaN(marg)||marg<0){toast('Informe uma margem válida (0 ou mais).',true);return false;}
+    if(!(dias>0)){toast('Informe os dias até voltar a botar.',true);return false;}
+    const payload={data_prevista_inicio:ini,margem_pct:marg,dias_ate_postura:dias,aves_plano:aves,obs:q('mm-obs')||null};
+    let res;
+    if(m)res=await supa.patch('mudas?id=eq.'+m.id,payload);
+    else res=await supa.post('mudas',{lote_id:loteId,galpao_id:gid,status:'planejada',...payload});
+    if(res===null){toast('Não foi possível salvar o plano da muda. Confira se o SQL da tabela "mudas" já foi executado.',true);return false;}
+    if(m)mudasC=mudasC.map(x=>x.id===m.id?{...x,...payload}:x);
+    else if(res&&res[0])mudasC.unshift(res[0]);
+    toast('Plano da muda salvo!');
+    _mudaRefresh(gid,loteId);
+  });
+  const upd=()=>{
+    const marg=parseFloat(mod.box.querySelector('#mm-marg').value)||0;
+    const dias=parseInt(mod.box.querySelector('#mm-dias').value)||MUDA_DIAS_POSTURA;
+    const ini=mod.box.querySelector('#mm-ini').value;
+    const c=mudaCalcPlano(aves,marg);
+    const fab=m?mudaFabricadoKg(m):0;
+    let h='Por abastecimento: ≈ '+_mKg(c.kgAb)+' kg ('+aves.toLocaleString('pt-BR')+' aves × 110 g)<br>'
+      +'Total ('+MUDA_ABASTECE.length+' abastecimentos): ≈ '+_mKg(c.total)+' kg<br>'
+      +'<strong>Com margem de '+marg+'%: ≈ '+_mKg(c.totalM)+' kg</strong>'
+      +(c.misturas?'<br>Misturas de Crescimento: '+c.misturas+' (mistura de '+_mKg(c.pesoMist)+' kg)':'')
+      +(m?'<br>Já fabricado para a muda: '+_mKg(fab)+' kg'+(c.totalM>fab?' (falta ≈ '+_mKg(c.totalM-fab)+' kg)':' ✓'):'');
+    if(ini){
+      const ag=mudaAgenda(ini);
+      h+='<br><br>Abastecimentos: '+ag.filter(x=>x.tipo==='abastece').map(x=>fmtD(x.data).slice(0,5)).join(', ')
+        +'<br>Muda acaba: '+_mFmt(ag[ag.length-1].data)+' (dia '+MUDA_DIA_FIM+')'
+        +'<br>Volta a botar (previsto): <strong>'+_mFmt(_mAdd(ini,dias))+'</strong>';
+    } else h+='<br><br>Informe a data de início prevista para ver o calendário e a data prevista de volta à postura.';
+    mod.box.querySelector('#mm-prev').innerHTML=h;
+  };
+  ['mm-ini','mm-marg','mm-dias'].forEach(id=>mod.box.querySelector('#'+id).addEventListener('input',upd));
+  upd();
+}
+
+// ── Iniciar muda (dia 1 real) / corrigir dia 1 ────────────────────────────
+function abrirModalIniciarMuda(mudaId,corrigir){
+  const m=mudasC.find(x=>x.id===mudaId);if(!m)return;
+  const g=GALPOES.find(x=>x.id===m.galpao_id);
+  const body='<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Dia 1 = primeiro dia sem abastecer ração (o dia em que a ração de postura acabou).</div>'
+    +'<div class="field-group"><div class="field-label">Dia 1 da muda</div><input class="field-input" id="mm-d1" type="date" value="'+String(m.data_inicio||m.data_prevista_inicio||_mHoje()).slice(0,10)+'"></div>';
+  const mod=_mudaModal((corrigir?'Corrigir dia 1 da muda':'Iniciar muda')+' — '+(g?g.nome:m.galpao_id),body,corrigir?'Salvar':'Iniciar muda',async()=>{
+    const d1=mod.box.querySelector('#mm-d1').value;
+    if(!d1){toast('Informe o dia 1 da muda.',true);return false;}
+    if(d1>_mHoje()&&!confirm('O dia 1 informado está no futuro. Iniciar mesmo assim?'))return false;
+    const patch=corrigir?{data_inicio:d1}:{status:'andamento',data_inicio:d1};
+    const res=await supa.patch('mudas?id=eq.'+m.id,patch);
+    if(res===null){toast('Não foi possível salvar a muda (falha de conexão).',true);return false;}
+    mudasC=mudasC.map(x=>x.id===m.id?{...x,...patch}:x);
+    toast(corrigir?'Dia 1 corrigido!':'Muda iniciada!');
+    _mudaRefresh(m.galpao_id,m.lote_id);
+  });
+}
+async function concluirMuda(mudaId){
+  const m=mudasC.find(x=>x.id===mudaId);if(!m)return;
+  if(!confirm('Marcar esta muda como concluída?'))return;
+  const res=await supa.patch('mudas?id=eq.'+m.id,{status:'concluida'});
+  if(res===null){toast('Não foi possível concluir a muda (falha de conexão).',true);return;}
+  mudasC=mudasC.map(x=>x.id===m.id?{...x,status:'concluida'}:x);
+  toast('Muda concluída.');_mudaRefresh(m.galpao_id,m.lote_id);
+}
+async function cancelarMuda(mudaId){
+  const m=mudasC.find(x=>x.id===mudaId);if(!m)return;
+  if(!confirm('Cancelar esta muda?'+(mudaFabricadoKg(m)>0?'\n\nAs fabricações de ração ligadas a ela continuam ligadas (podem ser desvinculadas no Histórico da Ração).':'')))return;
+  const res=await supa.patch('mudas?id=eq.'+m.id,{status:'cancelada'});
+  if(res===null){toast('Não foi possível cancelar a muda (falha de conexão).',true);return;}
+  mudasC=mudasC.map(x=>x.id===m.id?{...x,status:'cancelada'}:x);
+  toast('Muda cancelada.');_mudaRefresh(m.galpao_id,m.lote_id);
+}
+
+// ── Seção "Muda" na tela do lote ──────────────────────────────────────────
+function _mudaSecaoHtml(lote,gid,isAtivo){
+  let h='<div class="form-card-title" style="margin-top:16px"><span class="dot" style="background:var(--amber)"></span>Muda</div>';
+  const m=mudaAbertaDoLote(lote.id)||mudaUltimaConcluida(lote.id);
+  if(!m){
+    h+='<div style="font-size:13px;color:var(--muted);margin-bottom:8px">'+(isAtivo?'Nenhuma muda planejada.':'Nenhuma muda neste lote.')+'</div>';
+    if(isAtivo)h+='<button class="g-btn g-btn-edit" onclick="abrirModalPlanejarMuda(\''+gid+'\','+lote.id+',null)">Planejar muda</button>';
+    return h;
+  }
+  const linha=(k,v)=>'<div style="display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">'+k+'</span><span style="font-family:var(--mono);text-align:right">'+v+'</span></div>';
+  const stTxt=m.status==='andamento'?'Em andamento':m.status==='planejada'?'Planejada':'Concluída';
+  const c=mudaCalcPlano(avesReais[gid]??0,m.margem_pct??10);
+  const fab=mudaFabricadoKg(m);
+  const volta=mudaVoltaPostura(m);
+  h+='<div style="margin-bottom:8px"><span class="tag" style="background:var(--amber-pale);color:var(--amber)">'+stTxt+'</span></div>';
+  if(m.status==='andamento'){
+    const info=_mudaHojeInfo(m,gid);
+    h+='<div style="font-size:13px;font-weight:600;background:var(--amber-pale);border-radius:10px;padding:10px;margin-bottom:8px">'+(info.n>=1&&info.n<=MUDA_DIA_FIM?'Dia '+info.n+' de '+MUDA_DIA_FIM+' — ':'')+info.txt
+      +(info.prox&&!info.fim?'<div style="font-size:11px;font-family:var(--mono);font-weight:400;color:var(--muted);margin-top:4px">Próximo abastecimento: '+_mFmt(info.prox.data)+' (dia '+info.prox.dia+') · ≈ '+_mKg(c.kgAb)+' kg</div>':'')+'</div>';
+  }
+  h+=linha(m.status==='planejada'?'Início previsto (dia 1)':'Dia 1',_mFmt(mudaInicioRef(m)))
+    +linha('Volta a botar (previsto)',_mFmt(volta))
+    +linha('Ração necessária (com margem de '+(m.margem_pct??10)+'%)','≈ '+_mKg(c.totalM)+' kg'+(c.misturas?' · '+c.misturas+' mistura(s)':''))
+    +linha('Fabricado para a muda',_mKg(fab)+' kg'+(c.totalM>fab?' <span style="color:var(--amber)">(falta ≈ '+_mKg(c.totalM-fab)+' kg)</span>':' <span style="color:var(--green)">✓</span>'))
+    +linha('Custo da ração da muda',_mMoeda(mudaCustoRacao(m)));
+  const ini=mudaInicioRef(m);
+  if(ini){
+    const hoje=_mHoje();
+    const ag=mudaAgenda(ini);
+    const kg=_mKg(c.kgAb);
+    const rows=ag.map(x=>{
+      const eh=x.data===hoje&&m.status==='andamento';
+      const passado=m.status==='andamento'&&x.data<hoje;
+      const txt=x.tipo==='abastece'?'Abastecer ração de crescimento (≈ '+kg+' kg)':x.tipo==='fim'?'Dia pulado — a muda acaba':(x.dia===1?'Sem ração · colocar calcário nos cochos':'Sem ração');
+      return '<tr style="'+(eh?'background:var(--amber-pale);font-weight:600;':'')+(passado?'color:var(--muted);':'')+'"><td style="padding:3px 6px">'+x.dia+'</td><td style="padding:3px 6px">'+fmtD(x.data).slice(0,5)+'</td><td style="padding:3px 6px">'+txt+'</td></tr>';
+    }).join('')+'<tr style="'+(m.status==='andamento'&&_mAdd(ini,MUDA_DIA_FIM)===hoje?'background:var(--amber-pale);font-weight:600;':'')+'"><td style="padding:3px 6px">'+(MUDA_DIA_FIM+1)+'</td><td style="padding:3px 6px">'+fmtD(_mAdd(ini,MUDA_DIA_FIM)).slice(0,5)+'</td><td style="padding:3px 6px">Volta a ração de postura</td></tr>';
+    h+='<details style="margin-top:8px"'+(m.status==='andamento'?' open':'')+'><summary style="font-size:13px;cursor:pointer">'+(m.status==='planejada'?'Calendário previsto':'Agenda da muda')+'</summary>'
+      +'<table style="width:100%;font-size:12px;font-family:var(--mono);margin-top:6px;border-collapse:collapse"><thead><tr style="text-align:left;color:var(--muted)"><th style="padding:3px 6px">Dia</th><th style="padding:3px 6px">Data</th><th style="padding:3px 6px">O que fazer</th></tr></thead><tbody>'+rows+'</tbody></table>'
+      +'<div style="font-size:11px;color:var(--muted);margin-top:4px">Quantidades aproximadas (aves atuais × 110 g). Manter calcário nos cochos durante a muda.</div></details>';
+  }
+  h+='<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">';
+  if(m.status==='planejada'){
+    h+='<button class="g-btn g-btn-edit" onclick="abrirModalIniciarMuda('+m.id+')">Iniciar muda</button>'
+      +'<button class="g-btn" onclick="abrirModalPlanejarMuda(\''+gid+'\','+lote.id+','+m.id+')">Editar plano</button>'
+      +'<button class="g-btn" style="background:var(--red-pale);color:var(--red)" onclick="cancelarMuda('+m.id+')">Cancelar muda</button>';
+  } else if(m.status==='andamento'){
+    h+='<button class="g-btn" onclick="abrirModalIniciarMuda('+m.id+',true)">Corrigir dia 1</button>'
+      +'<button class="g-btn g-btn-edit" onclick="concluirMuda('+m.id+')">Concluir muda</button>'
+      +'<button class="g-btn" style="background:var(--red-pale);color:var(--red)" onclick="cancelarMuda('+m.id+')">Cancelar muda</button>';
+  }
+  h+='</div>';
+  return h;
+}
+
+// ── Opção "Ração para a muda" na fabricação ───────────────────────────────
+function atualizarOpcaoMudaRacao(){
+  const wrap=document.getElementById('r-muda-wrap');if(!wrap)return;
+  const gid=document.getElementById('r-galpao')?.value;
+  const m=gid?mudaAbertaDoGalpao(gid):null;
+  if(!m){wrap.innerHTML='';return;}
+  const tipo=document.getElementById('r-tipo')?.value;
+  const g=GALPOES.find(x=>x.id===gid);
+  const jaMarcado=document.getElementById('r-muda');
+  const marcado=(jaMarcado&&wrap.dataset.mid===String(m.id))?jaMarcado.checked:(tipo==='Crescimento');
+  wrap.dataset.mid=String(m.id);
+  wrap.innerHTML='<div class="trato-row" style="padding:12px 0;display:flex"><span class="trato-label" style="font-size:13px">Ração para a muda ('+(g?g.nome:gid)+' — '+(m.status==='andamento'?'em andamento':'planejada')+')</span><label class="toggle-wrap"><input type="checkbox" id="r-muda"'+(marcado?' checked':'')+'><span class="toggle-track"></span></label></div>';
+}
+function _racaoMudaIdSelecionado(){
+  const cb=document.getElementById('r-muda');if(!cb||!cb.checked)return null;
+  const gid=document.getElementById('r-galpao')?.value;
+  const m=gid?mudaAbertaDoGalpao(gid):null;
+  return m?m.id:null;
+}
+async function toggleRacaoMuda(rid){
+  const r=racaoCache.find(x=>x.id===rid);if(!r)return;
+  let novo=null;
+  if(!r.muda_id){
+    const m=r.galpao_destino_id?mudaAbertaDoGalpao(r.galpao_destino_id):null;
+    if(!m){toast('Não há muda planejada ou em andamento para o galpão desta fabricação.',true);return;}
+    novo=m.id;
+  } else if(!confirm('Desvincular esta fabricação da muda? O custo dela deixa de aparecer como custo da muda.'))return;
+  const res=await supa.patch('fabricacao_racao?id=eq.'+rid,{muda_id:novo});
+  if(res===null){toast('Não foi possível atualizar a fabricação. Confira se o SQL da muda (coluna muda_id) já foi executado.',true);return;}
+  racaoCache=racaoCache.map(x=>x.id===rid?{...x,muda_id:novo}:x);
+  toast(novo?'Fabricação ligada à muda.':'Fabricação desvinculada da muda.');
+  renderRacao();
+}
+
 function renderAlerts(){
   const c=document.getElementById('inicio-muda');
   if(!c)return;
-  const alerts=[];
+  const cards=[];
+  const linha=(a)=>'<div class="alert-banner show '+a.t+'"><div class="alert-title">'+a.title+'</div><div class="alert-text">'+a.text+'</div>'+(a.btns?'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'+a.btns+'</div>':'')+'</div>';
+  const bt=(txt,fn,cls)=>'<button class="g-btn '+(cls||'g-btn-edit')+'" onclick="'+fn+'">'+txt+'</button>';
   GALPOES.forEach(g=>{
     const lote=lotesC.find(l=>l.galpao_id===g.id&&l.status==='ativo');
     if(!lote)return;
-    const sem=calcSem(lote.nascimento);if(sem===null)return;
-    if(sem>=90)alerts.push({t:'critical',title:g.nome+' - Muda urgente',text:'Lote com '+sem+' semanas. Avaliar descarte imediatamente.'});
-    else if(sem>=85)alerts.push({t:'aviso',title:g.nome+' - Verificar necessidade de muda',text:'Lote com '+sem+' semanas (85-100 semanas).'});
+    const sem=calcSem(lote.nascimento);
+    const m=mudaAbertaDoLote(lote.id);
+    const verLote=bt('Ver lote',"_irParaLote('"+g.id+"',"+lote.id+")");
+    if(m&&m.status==='andamento'){
+      const info=_mudaHojeInfo(m,g.id);
+      const c1=mudaCalcPlano(avesReais[g.id]??0,m.margem_pct??10);
+      cards.push({t:'aviso',title:g.nome+' - Muda em andamento'+(info.n>=1&&info.n<=MUDA_DIA_FIM?' (dia '+info.n+' de '+MUDA_DIA_FIM+')':''),
+        text:info.txt+(info.prox&&!info.fim?'<br>Próximo abastecimento: '+_mFmt(info.prox.data)+' (dia '+info.prox.dia+') · ≈ '+_mKg(c1.kgAb)+' kg':'')+'<br>Volta a botar (previsto): '+_mFmt(mudaVoltaPostura(m)),
+        btns:verLote});
+    } else if(m&&m.status==='planejada'){
+      const c1=mudaCalcPlano(avesReais[g.id]??0,m.margem_pct??10);
+      const fab=mudaFabricadoKg(m);
+      cards.push({t:'aviso',title:g.nome+' - Muda planejada',
+        text:'Início previsto: '+_mFmt(m.data_prevista_inicio)+' · volta a botar: '+_mFmt(mudaVoltaPostura(m))+'<br>Ração de crescimento: necessário ≈ '+_mKg(c1.totalM)+' kg · fabricado '+_mKg(fab)+' kg'+(c1.totalM>fab?' (falta ≈ '+_mKg(c1.totalM-fab)+' kg)':' ✓'),
+        btns:bt('Iniciar muda','abrirModalIniciarMuda('+m.id+')')+bt('Editar plano',"abrirModalPlanejarMuda('"+g.id+"',"+lote.id+","+m.id+")")+verLote});
+    } else if(sem!==null&&sem>=85){
+      const plan=bt('Planejar muda',"abrirModalPlanejarMuda('"+g.id+"',"+lote.id+",null)");
+      if(sem>=90)cards.push({t:'critical',title:g.nome+' - Muda urgente',text:'Lote com '+sem+' semanas. Avaliar descarte imediatamente.',btns:plan});
+      else cards.push({t:'aviso',title:g.nome+' - Verificar necessidade de muda',text:'Lote com '+sem+' semanas (85-100 semanas).',btns:plan});
+    }
   });
-  c.innerHTML=alerts.length?alerts.map(a=>'<div class="alert-banner show '+a.t+'"><div class="alert-title">'+a.title+'</div><div class="alert-text">'+a.text+'</div></div>').join(''):'<div class="history-empty">Nenhum alerta de muda no momento.</div>';
+  c.innerHTML=cards.length?cards.map(linha).join(''):'<div class="history-empty">Nenhum alerta de muda no momento.</div>';
 }
 
 function buildCollabs(){
@@ -1027,6 +1325,8 @@ async function renderDetail(gid, loteId){
     html+='<div style="font-size:13px;color:var(--muted);margin-bottom:8px">Nenhum documento.</div>';
   }
   if(isAtivo)html+='<button class="g-btn g-btn-edit" style="margin-top:8px" onclick="abrirModalDoc('+lote.id+')">+ Adicionar documento</button>';
+
+  html+=_mudaSecaoHtml(lote,gid,isAtivo);
 
   // Saidas para abate
   html+='<div class="form-card-title" style="margin-top:16px"><span class="dot" style="background:var(--red)"></span>Saídas para abate</div>';
@@ -1983,6 +2283,7 @@ function buildHistMensal(gid,recs){
 
   const aves=avesReais[gid]||1;
   let totPentes=0,totOvos=0,totMortes=0,totAves=0,diasComDados=0;
+  let mOvos=0,mAves=0,mDias=0,muOvos=0,muAves=0,muDias=0;
 
   html+='<div class="ficha-table-wrap"><table class="ficha-table"><thead><tr>';
   html+='<th>Dia</th><th>Pentes</th><th>Ovos</th><th>Mortes</th><th>Galinhas</th><th>Postura%</th><th></th></tr></thead><tbody>';
@@ -1993,27 +2294,30 @@ function buildHistMensal(gid,recs){
     if(isFuture){html+='<tr class="futuro"><td>'+d+'</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>';continue;}
     if(r){
       const avesD=r.aves||aves;
+      const emMuda=!!mudaDoDia(gid,year+'-'+String(mon).padStart(2,'0')+'-'+String(d).padStart(2,'0'));
       const pct=avesD>0?(r.ovos/avesD*100).toFixed(1):'0.0';
       const pctColor=parseFloat(pct)>=80?'var(--green)':parseFloat(pct)>=60?'var(--amber)':'var(--red)';
       // Find the registro id for this day
       const dayRec=histCache.find(x=>x.galpao_id===gid&&x.data_registro===String(d).padStart(2,'0')+'/'+String(parseInt(activeMonth.split('-')[1])).padStart(2,'0')+'/'+activeMonth.split('-')[0]);
       const editBtn=dayRec?'<button onclick="event.stopPropagation();abrirEditRegistro('+dayRec.id+')" style="font-size:10px;font-family:var(--mono);background:var(--blue-pale);color:var(--blue);border:none;border-radius:4px;padding:2px 4px;cursor:pointer;margin-right:2px">editar</button><button onclick="event.stopPropagation();deletarRegistro('+dayRec.id+')" style="font-size:10px;font-family:var(--mono);background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 4px;cursor:pointer">excluir</button>':'';
-      html+='<tr><td>'+d+'</td><td>'+r.pentes+'</td><td>'+(r.ovos).toLocaleString('pt-BR')+'</td><td style="color:'+(r.mortes>0?'var(--amber)':'var(--text)')+'">'+r.mortes+'</td><td style="font-family:var(--mono);font-size:12px;border-bottom:1px solid var(--border)">'+avesD.toLocaleString('pt-BR')+'</td><td style="color:'+pctColor+';font-weight:600">'+pct+'%</td><td style="border-bottom:1px solid var(--border);padding:2px 4px">'+editBtn+'</td></tr>';
+      html+='<tr'+(emMuda?' style="background:var(--amber-pale)"':'')+'><td>'+d+(emMuda?' <span class="tag" style="background:var(--amber-pale);color:var(--amber);font-size:9px;padding:1px 4px">MUDA</span>':'')+'</td><td>'+r.pentes+'</td><td>'+(r.ovos).toLocaleString('pt-BR')+'</td><td style="color:'+(r.mortes>0?'var(--amber)':'var(--text)')+'">'+r.mortes+'</td><td style="font-family:var(--mono);font-size:12px;border-bottom:1px solid var(--border)">'+avesD.toLocaleString('pt-BR')+'</td><td style="color:'+pctColor+';font-weight:600">'+pct+'%</td><td style="border-bottom:1px solid var(--border);padding:2px 4px">'+editBtn+'</td></tr>';
       totPentes+=r.pentes;totOvos+=r.ovos;totMortes+=r.mortes;totAves+=(r.aves||aves);diasComDados++;
+      if(emMuda){muOvos+=r.ovos;muAves+=avesD;muDias++;}else{mOvos+=r.ovos;mAves+=avesD;mDias++;}
     } else {
       html+='<tr><td>'+d+'</td><td style="color:var(--border)">-</td><td style="color:var(--border)">-</td><td style="color:var(--border)">-</td><td style="color:var(--border)">-</td><td style="color:var(--border)">-</td><td style="border-bottom:1px solid var(--border);padding:2px 4px"><button onclick="event.stopPropagation();abrirNovoRegistroDia(\''+gid+'\','+d+',\''+activeMonth+'\')" style="font-size:10px;font-family:var(--mono);background:var(--green-pale);color:var(--green);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">+ add</button></td></tr>';
     }
   }
   // mediaPostura: total ovos / total aves (soma dos aves de cada dia com registro)
-  const avesMediaDia=diasComDados>0?totAves/diasComDados:1;
-  const mediaPostura=diasComDados>0?(totOvos/diasComDados/avesMediaDia*100).toFixed(1):'0';
+  const mediaPostura=mAves>0?(mOvos/mAves*100).toFixed(1):(muDias>0?'-':'0');
+  const mediaMuda=muAves>0?(muOvos/muAves*100).toFixed(1):null;
   html+='</tbody><tfoot><tr class="ficha-total-row"><td>Total</td><td>'+totPentes+'</td><td>'+totOvos.toLocaleString('pt-BR')+'</td><td>'+totMortes+'</td><td>'+qtdFinal.toLocaleString('pt-BR')+'</td><td>'+mediaPostura+'%</td></tr></tfoot></table></div>';
 
   // Summary cards
   html+='<div class="ficha-resumo" style="margin-top:10px">';
   html+='<div class="ficha-resumo-item"><div class="ficha-resumo-label">Total pentes</div><div class="ficha-resumo-value">'+totPentes+'</div></div>';
   html+='<div class="ficha-resumo-item"><div class="ficha-resumo-label">Total ovos</div><div class="ficha-resumo-value">'+totOvos.toLocaleString('pt-BR')+'</div></div>';
-  html+='<div class="ficha-resumo-item"><div class="ficha-resumo-label">Postura média</div><div class="ficha-resumo-value" style="color:var(--green)">'+mediaPostura+'%</div></div>';
+  html+='<div class="ficha-resumo-item"><div class="ficha-resumo-label">Postura média'+(muDias>0?' (sem muda)':'')+'</div><div class="ficha-resumo-value" style="color:var(--green)">'+mediaPostura+(mediaPostura==='-'?'':'%')+'</div></div>';
+  if(mediaMuda!==null)html+='<div class="ficha-resumo-item"><div class="ficha-resumo-label">Postura na muda ('+muDias+' dia'+(muDias>1?'s':'')+')</div><div class="ficha-resumo-value" style="color:var(--amber)">'+mediaMuda+'%</div></div>';
   html+='</div>';
   return html;
 }
@@ -2123,6 +2427,7 @@ let salariosC=[];
 let funcionariosC=[];
 let tarefasC=[],tarefasExecucoesC=[],lembretesC=[],docGranjaC=[];
 let saidasAbateC=[];
+let mudasC=[];
 function renderRacao(){
   const el=document.getElementById('tab-racao');if(!el)return;
   const rt=window._racaoTab||'registrar';
@@ -2146,11 +2451,12 @@ function renderRacaoForm(){
   const tiposFormula=Object.keys(formulasDB).length?Object.keys(formulasDB):['Postura','Crescimento'];
   const tipoOpts=tiposFormula.map(t=>'<option value="'+t+'">'+t+'</option>').join('')+'<option value="Outro">Outro (Personalizar)</option>';
   el.innerHTML='<div class="form-card"><div class="form-card-title"><span class="dot" style="background:#52B788"></span>Nova fabricação</div>'
-    +'<div class="field-group"><div class="field-label">Tipo de ração</div><select class="field-input" id="r-tipo" onchange="onTipoRacaoChange()">'+tipoOpts+'</select></div>'
+    +'<div class="field-group"><div class="field-label">Tipo de ração</div><select class="field-input" id="r-tipo" onchange="onTipoRacaoChange();atualizarOpcaoMudaRacao()">'+tipoOpts+'</select></div>'
     +'<div id="r-form-normal">'
     +'<div class="field-row"><div class="field-group"><div class="field-label">Data de fabricação</div><input class="field-input" id="r-data" type="date" value="'+new Date().toISOString().slice(0,10)+'"></div><div class="field-group"><div class="field-label">Num. de misturas</div><input class="field-input" id="r-misturas" type="number" min="0.5" step="0.5" value="1" oninput="calcPesoTotal()"></div></div>'
     +'<div class="field-group"><div class="field-label">Peso total (kg)</div><div style="font-size:22px;font-weight:600;font-family:var(--mono);color:var(--green);padding:6px 0" id="r-peso-display">1.015,84 kg</div><div style="font-size:11px;color:var(--muted);font-family:var(--mono)" id="r-peso-note">1 mistura = 1.015,84 kg (peso real da fórmula)</div></div>'
-    +'<div class="field-group"><div class="field-label">Galpão de destino</div><select class="field-input" id="r-galpao"><option value="">Selecione...</option>'+GALPOES.map(g=>'<option value="'+g.id+'">'+g.nome+'</option>').join('')+'</select></div>'
+    +'<div class="field-group"><div class="field-label">Galpão de destino</div><select class="field-input" id="r-galpao" onchange="atualizarOpcaoMudaRacao()"><option value="">Selecione...</option>'+GALPOES.map(g=>'<option value="'+g.id+'">'+g.nome+'</option>').join('')+'</select></div>'
+    +'<div id="r-muda-wrap"></div>'
     +'<div class="trato-row" id="r-corante-wrap" style="padding:12px 0;display:flex"><span class="trato-label" style="font-size:13px">Com corante</span><label class="toggle-wrap"><input type="checkbox" id="r-corante" checked onchange="atualizaPreviewEstoque()"><span class="toggle-track"></span></label></div>'
     +'<div class="trato-row" id="r-personalizar-wrap" style="padding:12px 0;display:flex"><span class="trato-label" style="font-size:13px">Personalizar ingredientes desta fabricação</span><label class="toggle-wrap"><input type="checkbox" id="r-personalizar" onchange="toggleRacaoPersonalizar()"><span class="toggle-track"></span></label></div>'
     +'<div id="r-personalizar-area" style="display:none"></div>'
@@ -2759,7 +3065,7 @@ async function recalcularEstoqueProduto(produtoId){
       const delta=m.tipo_movimento==='entrada'?parseFloat(m.quantidade||0):-parseFloat(m.quantidade||0);
       if((m.entreposto||'grota')==='matriz')saldoMatriz+=delta;else saldoGrota+=delta;
     });
-    saldoGrota=parseFloat(saldoGrota.toFixed(4));saldoMatriz=parseFloat(saldoMatriz.toFixed(4));
+    saldoGrota=parseFloat(saldoGrota.toFixed(6));saldoMatriz=parseFloat(saldoMatriz.toFixed(6));
     const res=await supa.patch('produtos?id=eq.'+produtoId,{estoque_grota:saldoGrota,estoque_matriz:saldoMatriz});
     if(res===null)return null;
     produtosC=produtosC.map(x=>x.id===produtoId?{...x,estoque_grota:saldoGrota,estoque_matriz:saldoMatriz}:x);
@@ -2809,7 +3115,7 @@ async function recalcularPepsProduto(produtoId){
         for(const lote of disponiveis){
           if(qtRest<=0)break;
           const usar=Math.min(qtRest,lote.restante);
-          lote.restante=parseFloat((lote.restante-usar).toFixed(4));
+          lote.restante=parseFloat((lote.restante-usar).toFixed(6));
           qtRest-=usar;
         }
         // sobra (qtRest>0): deficit do produto nesse ponto — nenhum lote fica negativo por causa disso.
@@ -2827,6 +3133,7 @@ async function recalcularPepsProduto(produtoId){
 // Recalcula estoque + PEPS de varios produtos de uma vez (helper usado por toda acao
 // que mexe em mais de um produto — racao, empenho de insumos etc).
 async function recalcularEstoqueEPeps(produtoIds){
+  _insMovs=null;_empCusto=null; // custo de embalagem depende dos movimentos/compras: recalcula sob demanda
   for(const pid of new Set(produtoIds)){
     await recalcularPepsProduto(pid);
     await recalcularEstoqueProduto(pid);
@@ -2934,7 +3241,7 @@ async function salvarRacao(btn){
         reEnable();return;
       }
     }
-    const resPers=await supa.post('fabricacao_racao',{tipo,data_fabricacao:data,num_misturas:parseFloat(misturasPers.toFixed(4)),peso_total_kg:parseFloat(pesoPers.toFixed(4)),galpao_destino_id:gidDestPers||null,galpao_destino_nome:gNomeDestPers||null,lote_id:loteIdPers,com_corante:_racaoPersItens.some(i=>i.nome==='Corante'&&(parseFloat(i.quantidade)||0)>0),obs:obsPers||null,valor_modo:valorModoPers,personalizada:true,itens_personalizados:JSON.stringify(_racaoPersSerializar(_racaoPersItens,_racaoPersBase))});
+    const resPers=await supa.post('fabricacao_racao',{tipo,data_fabricacao:data,num_misturas:parseFloat(misturasPers.toFixed(4)),peso_total_kg:parseFloat(pesoPers.toFixed(4)),galpao_destino_id:gidDestPers||null,galpao_destino_nome:gNomeDestPers||null,lote_id:loteIdPers,com_corante:_racaoPersItens.some(i=>i.nome==='Corante'&&(parseFloat(i.quantidade)||0)>0),obs:obsPers||null,valor_modo:valorModoPers,personalizada:true,itens_personalizados:JSON.stringify(_racaoPersSerializar(_racaoPersItens,_racaoPersBase)),...(_racaoMudaIdSelecionado()?{muda_id:_racaoMudaIdSelecionado()}:{})});
     if(!resPers){toast('Erro ao salvar fabricação. Verifique a conexão.',true);reEnable();return;}
     const fabIdPers=resPers&&resPers[0]?resPers[0].id:null;
     if(resPers&&resPers[0])racaoCache.unshift(resPers[0]);
@@ -3044,7 +3351,7 @@ async function salvarRacao(btn){
     }
   }
 
-  const res=await supa.post('fabricacao_racao',{tipo,data_fabricacao:data,num_misturas:parseFloat(misturas.toFixed(4)),peso_total_kg:parseFloat(peso.toFixed(4)),galpao_destino_id:gidDest||null,galpao_destino_nome:gNomeDest||null,lote_id:loteIdDestino,valor_mistura:valorManual,com_corante:comCorante,obs:obs||null,valor_modo:valorModo});
+  const res=await supa.post('fabricacao_racao',{tipo,data_fabricacao:data,num_misturas:parseFloat(misturas.toFixed(4)),peso_total_kg:parseFloat(peso.toFixed(4)),galpao_destino_id:gidDest||null,galpao_destino_nome:gNomeDest||null,lote_id:loteIdDestino,valor_mistura:valorManual,com_corante:comCorante,obs:obs||null,valor_modo:valorModo,...(_racaoMudaIdSelecionado()?{muda_id:_racaoMudaIdSelecionado()}:{})});
   if(!res){toast('Erro ao salvar fabricação. Verifique a conexão.',true);reEnable();return;}
   const fabId=res&&res[0]?res[0].id:null;
   if(res&&res[0])racaoCache.unshift(res[0]);
@@ -3176,12 +3483,14 @@ function renderRacaoHist(){
       +(r.galpao_destino_nome?'<span class="tag tag-collab">'+r.galpao_destino_nome+'</span>':'')
       +corTag
       +(r.valor_mistura?'<span class="tag" style="background:var(--green-pale);color:var(--green)">R$ '+parseFloat(r.valor_mistura).toFixed(2)+'/mis</span>':'')
+      +(r.muda_id?'<span class="tag" style="background:var(--amber-pale);color:var(--amber)">Muda</span>':'')
       +(r.personalizada?'<span class="tag" style="background:var(--blue-pale);color:var(--blue)" title="Ingredientes ajustados só para esta fabricação">Personalizada</span>':'')
       +(r.personalizada?'<span class="tag" style="background:var(--bg);color:var(--muted);border:1px solid var(--border)">'+_fmtKgRacao((parseFloat(r.peso_total_kg||0))/(parseFloat(r.num_misturas||1)||1))+' kg/mis</span>':'')
       +'</div>'
       +_racaoPersDetalheHtml(r)
       +'<div style="display:flex;gap:6px;margin-top:6px">'
       +(r.tipo==='Outro'?'':'<button class="g-btn g-btn-edit" onclick="editarRacao('+r.id+')">Editar</button>')
+      +(r.tipo==='Outro'||(!r.muda_id&&!(r.galpao_destino_id&&mudaAbertaDoGalpao(r.galpao_destino_id)))?'':'<button class="g-btn" style="background:var(--amber-pale);color:var(--amber)" onclick="toggleRacaoMuda('+r.id+')">'+(r.muda_id?'Desvincular da muda':'Vincular à muda')+'</button>')
       +'<button class="g-btn" style="background:var(--red-pale);color:var(--red)" onclick="deletarRacao('+r.id+')">Excluir</button>'
       +'</div>';
     el.appendChild(div);
@@ -3478,13 +3787,30 @@ function calcErPeso(){
 }
 
 async function deletarRacao(rid){
-  if(!confirm('Excluir esta fabricação? O estoque dos ingredientes será devolvido.'))return;
-  await _estornarRacaoEstoque(rid);
-  await supa.del('fabricacao_racao?id=eq.'+rid);
-  racaoCache=racaoCache.filter(x=>x.id!==rid);
-  toast('Fabricação excluída. Estoque devolvido.');
-  refreshProducaoIfActive();
-  renderRacaoHist();
+  if(window._excluindoRacao)return;             // trava contra duplo clique / dois modais
+  const r=racaoCache.find(x=>_eqId(x.id,rid));
+  if(!r){toast('Fabricação não encontrada. Atualize a tela.',true);return;}
+  window._excluindoRacao=true;
+  try{
+    const peso=parseFloat(r.peso_total_kg)||0;
+    const ok=await _confirmarExclusaoSegura({
+      titulo:'Excluir fabricação de ração?',
+      nome:(r.tipo||'Ração')+(r.personalizada?' (personalizada)':''),
+      detalhe:(r.data_fabricacao?fmtD(r.data_fabricacao):'')+' · '+peso.toLocaleString('pt-BR')+' kg'+(r.galpao_destino_nome?' · '+r.galpao_destino_nome:''),
+      nota:'O estoque dos ingredientes será devolvido e esta fabricação deixa de contar no Centro de Custo.'
+    });
+    if(!ok)return;
+    // 1) exclui a fabricação PRIMEIRO e só segue se o banco confirmar que apagou; se falhar, NADA muda
+    const rd=await _delConfirmado('fabricacao_racao?id=eq.'+r.id);
+    if(rd===null){toast('Falha ao excluir a fabricação no banco. Nada foi alterado — tente novamente.',true);return;}
+    if(!rd.length){toast('O banco NÃO excluiu esta fabricação (bloqueio de permissão/regra do banco). Nada foi alterado.',true);return;}
+    racaoCache=racaoCache.filter(x=>!_eqId(x.id,r.id));
+    // 2) devolve o estoque (cancela os movimentos e recalcula estoque/PEPS)
+    await _estornarRacaoEstoque(r.id);
+    toast('Fabricação excluída. Estoque devolvido.');
+    refreshProducaoIfActive();
+    renderRacaoHist();
+  }finally{window._excluindoRacao=false;}
 }
 
 function refreshProducaoIfActive(){
@@ -4879,20 +5205,20 @@ function renderVendaEmpenhos(){
   // Empenhos disponiveis: data <= dataVenda E sem venda_id (ainda nao usados em nenhuma venda)
   // Tambem exclui os ja adicionados nesta sessao (_vendaRows)
   const empenhosJaAdicionados=new Set((window._vendaRows||[]).map(r=>r.empenhoId).filter(Boolean));
-  const emps=entrepostoEmpenhoC.filter(e=>e.data<=dataVenda&&!e.venda_id&&!empenhosJaAdicionados.has(e.id));
+  const emps=entrepostoEmpenhoC.filter(e=>e.data<=dataVenda&&empSaldo(e)>0.0001&&!empenhosJaAdicionados.has(e.id));
   if(!emps.length){listDiv.innerHTML='<div style="font-size:12px;color:var(--muted)">Nenhum empenho disponível até esta data.</div>';return;}
   listDiv.innerHTML='';
   emps.forEach(emp=>{
     const nomeLimpo=(emp.produto_nome||'').replace(/\s*\(.*\).*/g,'').trim();
     const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;gap:8px;margin-bottom:6px;padding:8px;background:var(--card);border-radius:8px';
     const label=document.createElement('div');label.style.cssText='flex:1;font-size:12px';
-    label.innerHTML='<div style="font-weight:500">'+nomeLimpo+'</div><div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(emp.data)+' · Empenhado: '+emp.quantidade+' '+emp.unidade+'</div>';
-    const qtdInp=document.createElement('input');qtdInp.type='number';qtdInp.min='0';qtdInp.step='1';qtdInp.max=emp.quantidade;qtdInp.placeholder='0';
+    label.innerHTML='<div style="font-weight:500">'+nomeLimpo+'</div><div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(emp.data)+' · Saldo do empenho: '+_embN(empSaldo(emp))+' '+emp.unidade+(empSaldo(emp)<emp.quantidade?' (de '+emp.quantidade+')':'')+'</div>';
+    const qtdInp=document.createElement('input');qtdInp.type='number';qtdInp.min='0';qtdInp.step='1';qtdInp.max=empSaldo(emp);qtdInp.placeholder='0';qtdInp.value=empSaldo(emp);
     qtdInp.style.cssText='width:60px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:3px 6px;text-align:right';
     const addBtn=document.createElement('button');addBtn.className='g-btn g-btn-edit';addBtn.textContent='Add';
     addBtn.onclick=()=>{
       const q=parseFloat(qtdInp.value||0);if(!q){toast('Informe a quantidade',true);return;}
-      if(q>emp.quantidade){toast('Máximo: '+emp.quantidade+' '+emp.unidade,true);return;}
+      if(q>empSaldo(emp)+0.0001){toast('Máximo (saldo): '+_embN(empSaldo(emp))+' '+emp.unidade,true);return;}
       const prod=produtosC.find(p=>p.id===emp.produto_id);
       let unid=UNIDADES_OVO[0];
       if(emp.unidade==='caixa')unid=UNIDADES_OVO.find(u=>u.id==='caixa')||UNIDADES_OVO[2];
@@ -4900,6 +5226,7 @@ function renderVendaEmpenhos(){
       adicionarLinhaVenda(nomeLimpo,prod||{descricao:nomeLimpo},unid,emp.id);
       // Pre-fill quantity
       const i=window._vendaRows.length-1;
+      window._vendaRows[i].empenhoQtd=q;
       setTimeout(()=>{
         const qEl=document.getElementById('vqtd_'+i);if(qEl){qEl.value=q;calcItemVenda(i);calcTotalVenda();}
       },100);
@@ -4916,7 +5243,7 @@ function renderVendaEmpenhos(){
 function renderProcedenciaSection(){
   const sec=document.getElementById('v-procedencia-section');if(!sec)return;
   const rows=window._vendaRows||[];
-  const lotesAtivos=lotesC.filter(l=>l.status==='ativo');
+  const lotesAtivos=_lotesParaProcedencia(document.getElementById('v-data')?.value); // ativos E encerrados (a data da venda pode ser de lote já fechado)
   if(!rows.length||!lotesAtivos.length){sec.innerHTML='';return;}
   sec.innerHTML='';
   const title=document.createElement('div');
@@ -4950,10 +5277,7 @@ function renderProcedenciaSection(){
     if(remaining>0.001){
       const addRow=document.createElement('div');addRow.style.cssText='display:flex;align-items:center;gap:6px;margin-top:6px';
       const sel=document.createElement('select');sel.className='field-input';sel.style.cssText='flex:2;font-size:12px';
-      sel.innerHTML='<option value="">Selecione lote...</option>'+lotesAtivos.map(l=>{
-        const g2=GALPOES.find(x=>x.id===l.galpao_id);
-        return '<option value="'+l.id+'">'+(l.codigo||l.id)+' — '+(g2?g2.nome:l.galpao_id)+'</option>';
-      }).join('');
+      sel.innerHTML='<option value="">Selecione lote...</option>'+lotesAtivos.map(_loteOptLabel).join('');
       const inp=document.createElement('input');inp.type='number';inp.min='0';inp.step='any';inp.value=remaining.toFixed(2);
       inp.className='field-input';inp.style.cssText='width:70px;font-family:var(--mono);font-size:12px';
       const addBtn2=document.createElement('button');addBtn2.className='g-btn g-btn-edit';addBtn2.textContent='+ Add';
@@ -5008,11 +5332,21 @@ async function salvarVenda(){
     toast('Venda registrada!');
   }
   if(vid){for(const item of itens){const ir=await supa.post('venda_itens',{venda_id:vid,...item});if(ir&&ir[0])vendasItensC.push(ir[0]);}}
-  // Vincular empenhos usados a esta venda (impede que aparecam disponiveis em vendas futuras)
-  const empenhosUsados=(window._vendaRows||[]).map(r=>r.empenhoId).filter(Boolean);
-  if(empenhosUsados.length){
-    await Promise.all(empenhosUsados.map(eid=>supa.patch('entreposto_empenho?id=eq.'+eid,{venda_id:vid})));
-    empenhosUsados.forEach(eid=>{entrepostoEmpenhoC=entrepostoEmpenhoC.map(e=>e.id===eid?{...e,venda_id:vid}:e);});
+  // Vincular empenhos usados a esta venda (vínculo parcial: o saldo do empenho continua disponível)
+  if(vid){
+    let falhouVinc=0;
+    for(let i=0;i<(window._vendaRows||[]).length;i++){
+      const r=window._vendaRows[i];
+      if(!r||!r.empenhoId)continue;
+      const idx=itemIdxPorRow[i];
+      if(idx===undefined)continue;
+      const emp=entrepostoEmpenhoC.find(e=>_eqId(e.id,r.empenhoId));
+      const qLinha=parseFloat(document.getElementById('vqtd_'+i)?.value||0);
+      const qVinc=Math.min(r.empenhoQtd||qLinha,emp?empSaldo(emp):qLinha);
+      const ok=await vincularEmpenho(r.empenhoId,vid,idx,qVinc);
+      if(!ok)falhouVinc++;
+    }
+    if(falhouVinc)toast('Venda salva, mas '+falhouVinc+' empenho(s) NÃO foram vinculados. Vincule em Editar venda.',true);
   }
   // Save procedencia with venda_item_id
   const proc=window._vendaProc||{};
@@ -5725,6 +6059,10 @@ function imprimirVenda(vid){
 
 async function excluirVenda(vid){
   if(!confirm('Excluir esta venda permanentemente?'))return;
+  // Libera os empenhos (a baixa de insumos NÃO muda: a embalagem já foi gasta) — antes ficavam presos a uma venda inexistente
+  await supa.del('empenho_vinculos?venda_id=eq.'+vid);
+  empenhoVinculosC=empenhoVinculosC.filter(v=>!_eqId(v.venda_id,vid));
+  if(entrepostoEmpenhoC.some(e=>_eqId(e.venda_id,vid))){await supa.patch('entreposto_empenho?venda_id=eq.'+vid,{venda_id:null});entrepostoEmpenhoC=entrepostoEmpenhoC.map(e=>_eqId(e.venda_id,vid)?{...e,venda_id:null}:e);}
   await supa.del('venda_pagamentos?venda_id=eq.'+vid);
   await supa.del('venda_procedencia?venda_id=eq.'+vid);
   await supa.del('venda_itens?venda_id=eq.'+vid);
@@ -5788,6 +6126,7 @@ function editarVenda(vid){
     return{...p,_itemIdx:0};
   });
   renderEvProcedencia(vid,itens,window._editVendaProc);
+  renderEvEmpenhos(vid);
 
   document.getElementById('modal-edit-venda').classList.remove('hidden');
 }
@@ -5848,11 +6187,8 @@ function renderEvProcedencia(vid,itens,proc){
       const semLote=remaining*uPr*_evFatorGlobal();
       restLbl.textContent='Restam: '+remaining+' '+unid+(semLote>0?' · ⚠ R$ '+semLote.toLocaleString('pt-BR',{minimumFractionDigits:2})+' sem lote (fora do Centro de Custo)':'');card.appendChild(restLbl);
       const sel=document.createElement('select');sel.className='field-input';sel.style.cssText='flex:2;font-size:12px';
-      const lotesAtivos=lotesC.filter(l=>l.status==='ativo');
-      sel.innerHTML='<option value="">Selecione lote...</option>'+lotesAtivos.map(l=>{
-        const g2=GALPOES.find(x=>x.id===l.galpao_id);
-        return '<option value="'+l.id+'">'+(l.codigo||l.id)+' — '+(g2?g2.nome:l.galpao_id)+'</option>';
-      }).join('');
+      const lotesAtivos=_lotesParaProcedencia(document.getElementById('ev-data')?.value); // ativos E encerrados
+      sel.innerHTML='<option value="">Selecione lote...</option>'+lotesAtivos.map(_loteOptLabel).join('');
       const inp=document.createElement('input');inp.type='number';inp.min='0';inp.step='any';
       inp.value=remaining.toFixed(2);inp.className='field-input';inp.style.cssText='width:70px;font-family:var(--mono);font-size:12px';
       const addBtn=document.createElement('button');addBtn.className='g-btn g-btn-edit';addBtn.textContent='+ Add';
@@ -5978,6 +6314,7 @@ async function salvarEdicaoVenda(){
     const r=await supa.post('venda_itens',{venda_id:vid,produto:item.produto,quantidade:item.quantidade,valor_unitario:item.valor_unitario,desconto_unitario:item.desconto_unitario,valor_final:item.valor_final});
     if(r&&r[0])vendasItensC.push(r[0]);
   }
+  await _remapVinculosItens(vid); // itens ganharam ids novos: mantém o vínculo dos empenhos
   // Recriar procedencia
   // Os valores (R$) e as quantidades por lote são RECALCULADOS a partir dos campos atuais da tela:
   // assim, lançar/alterar preço ou quantidade depois atualiza a receita de cada lote automaticamente,
@@ -7027,6 +7364,7 @@ function _ccMesesDoLote(lote,loteId){
 }
 
 function abrirResumoLote(gid,loteId,panel){
+  if(_embalagemEsperar(()=>abrirResumoLote(gid,loteId,panel)))return;
   const lote=lotesC.find(l=>l.id===loteId);
   const g=GALPOES.find(x=>x.id===gid);
   if(!lote||!g)return;
@@ -7078,7 +7416,8 @@ function abrirResumoLote(gid,loteId,panel){
     const despTotal=despMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0);
     const salMes=salariosC.filter(s=>s.lote_id===loteId&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
     const salTotal=salMes.reduce((a,s)=>a+(parseFloat(s.valor)||0),0);
-    const custoMes=racaoTotal+despTotal+salTotal;
+    const embMes=embalagemLoteMes(loteId,ano,mes);
+    const custoMes=racaoTotal+despTotal+salTotal+embMes.total;
     const resultadoMes=receitaMes-custoMes;
     totalReceitas+=receitaMes;totalCustos+=custoMes;
 
@@ -7126,7 +7465,7 @@ function abrirResumoLote(gid,loteId,panel){
 
     // Custos detalhados
     detail.innerHTML+='<div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:10px;margin-bottom:6px">Custos</div>';
-    if(racaoMes.length||despMes.length||salMes.length){
+    if(racaoMes.length||despMes.length||salMes.length||embMes.linhas.length){
       if(racaoTotal>0)detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Ração ('+racaoMes.length+' fabricação/ões)</span><span style="font-family:var(--mono)">'+fmtR(racaoTotal)+'</span></div>';
       despMes.forEach(dep=>{
         detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">'+(dep.descricao||'Despesa')+'</span><span style="font-family:var(--mono)">'+fmtR(dep.valor)+'</span></div>';
@@ -7134,6 +7473,7 @@ function abrirResumoLote(gid,loteId,panel){
       salMes.forEach(sal=>{
         detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">'+(sal.descricao||sal.usuario_nome||'Salário')+'</span><span style="font-family:var(--mono)">'+fmtR(sal.valor)+'</span></div>';
       });
+      if(embMes.total>0)detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Embalagem via empenho ('+embMes.linhas.length+' venda(s))</span><span style="font-family:var(--mono)">'+fmtR(embMes.total)+'</span></div>';
     } else {
       detail.innerHTML+='<div style="font-size:12px;color:var(--muted);padding:2px 0">Sem custos neste mês</div>';
     }
@@ -7151,11 +7491,13 @@ function abrirResumoLote(gid,loteId,panel){
 
   // Somatória final
   const resultadoLote=totalReceitas-totalCustos-custoGalinhas;
+  const custoMudaLote=racaoCache.filter(r=>r.lote_id===loteId&&r.muda_id).reduce((a,r)=>a+(parseFloat(r.valor_mistura||0)*parseFloat(r.num_misturas||1)),0);
   const totCard=document.createElement('div');
   totCard.style.cssText='border:2px solid var(--blue);border-radius:10px;padding:14px;margin-top:8px;background:var(--blue-pale)';
   totCard.innerHTML='<div style="font-size:13px;font-weight:700;color:var(--blue);margin-bottom:10px;text-transform:uppercase;letter-spacing:.04em">Resultado do Lote</div>'
     +'<div style="display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Total receitas</span><span style="font-family:var(--mono);color:var(--green);font-weight:600">'+fmtR(totalReceitas)+'</span></div>'
     +'<div style="display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Total custos mensais</span><span style="font-family:var(--mono);color:var(--red);font-weight:600">'+fmtR(totalCustos)+'</span></div>'
+    +(custoMudaLote>0?'<div style="display:flex;justify-content:space-between;font-size:12px;padding:5px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Dos custos: ração da muda</span><span style="font-family:var(--mono);color:var(--amber)">'+fmtR(custoMudaLote)+'</span></div>':'')
     +(custoGalinhas>0?'<div style="display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Custo das galinhas ('+(lote.aves_iniciais||0).toLocaleString('pt-BR')+' × '+fmtR(lote.valor_unitario_ave||0)+')</span><span style="font-family:var(--mono);color:var(--red);font-weight:600">'+fmtR(custoGalinhas)+'</span></div>':'')
     +(custoGalinhas===0?'<div style="font-size:11px;font-family:var(--mono);color:var(--muted);padding:4px 0">⚠ Custo de aquisição das galinhas não informado. Edite o lote para adicionar.</div>':'')
     +'<div style="display:flex;justify-content:space-between;font-size:15px;padding:8px 0;margin-top:4px"><span style="font-weight:700">Resultado final</span><span style="font-family:var(--mono);font-weight:700;color:'+(isPos(resultadoLote)?'var(--green)':'var(--red)')+'">'+fmtR(resultadoLote)+'</span></div>';
@@ -7171,6 +7513,7 @@ function abrirResumoLote(gid,loteId,panel){
 }
 
 function abrirCCLote(gid,loteId,panelArg){
+  if(_embalagemEsperar(()=>abrirCCLote(gid,loteId,panelArg)))return;
   window._ccGid=gid;window._ccLoteId=loteId;
   const panel=panelArg||document.getElementById('cc-panel');if(!panel)return;
   const lote=lotesC.find(l=>l.id===loteId);
@@ -7191,6 +7534,7 @@ function abrirCCLote(gid,loteId,panelArg){
 
   const title=document.createElement('div');title.style.cssText='font-size:16px;font-weight:600;margin-bottom:14px';
   title.textContent=(g?g.nome:'')+(lote?' — '+lote.raca:'');panel.appendChild(title);
+  {const nb=document.createElement('div');nb.innerHTML=embalagemNaoApropriadaHtml();if(nb.innerHTML)panel.appendChild(nb);}
   months.forEach(({ano,mes})=>{
     const btn=document.createElement('div');btn.className='history-item';btn.style.cssText='cursor:pointer;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center';
     // Preview: calcular resultado do mes (receita - custos)
@@ -7213,7 +7557,7 @@ function abrirCCLote(gid,loteId,panelArg){
     const despTotal=despMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0);
     const salMes=salariosC.filter(s=>s.lote_id===loteId&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
     const salTotal=salMes.reduce((a,s)=>a+(parseFloat(s.valor)||0),0);
-    const resultado=receitaMes-(racaoTotal+despTotal+salTotal);
+    const resultado=receitaMes-(racaoTotal+despTotal+salTotal+embalagemLoteMes(loteId,ano,mes).total);
     const isNeg=resultado<0;
     const resultadoStr=(isNeg?'- ':'')+'R$ '+Math.abs(resultado).toLocaleString('pt-BR',{minimumFractionDigits:2});
     btn.innerHTML='<div><div style="font-weight:600;font-size:14px">'+MESES_CC[mes-1]+' '+ano+'</div>'
@@ -7225,6 +7569,7 @@ function abrirCCLote(gid,loteId,panelArg){
 }
 
 function abrirCCMes(gid,loteId,ano,mes){
+  if(_embalagemEsperar(()=>abrirCCMes(gid,loteId,ano,mes)))return;
   window._ccGid=gid;window._ccLoteId=loteId;window._ccAno=ano;window._ccMes=mes;
   const panel=document.getElementById('cc-panel');if(!panel)return;
   const lote=lotesC.find(l=>l.id===loteId);
@@ -7356,11 +7701,13 @@ function abrirCCMes(gid,loteId,ano,mes){
       ?'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">Personalizada · '+_fmtKgRacao(pesoMisCC)+' kg/mistura · '+_fmtKgRacao(r.peso_total_kg)+' kg no total · R$ '+parseFloat(r.valor_mistura||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'/mistura'+(parseFloat(r.peso_total_kg||0)>0?' · R$ '+(val/parseFloat(r.peso_total_kg)).toLocaleString('pt-BR',{minimumFractionDigits:3,maximumFractionDigits:3})+'/kg':'')+'</div>'
       :'';
     return '<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><div style="display:flex;justify-content:space-between;align-items:center">'
-      +'<div>'+r.tipo+' — '+parseFloat(r.num_misturas||1).toLocaleString('pt-BR',{maximumFractionDigits:2})+' mistura(s)<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(r.data_fabricacao)+'</div>'+detPers+'</div>'
+      +'<div>'+r.tipo+(r.muda_id?' <span class="tag" style="background:var(--amber-pale);color:var(--amber)">Muda</span>':'')+' — '+parseFloat(r.num_misturas||1).toLocaleString('pt-BR',{maximumFractionDigits:2})+' mistura(s)<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(r.data_fabricacao)+'</div>'+detPers+'</div>'
       +'<div style="display:flex;align-items:center;gap:8px">'
       +'<span style="font-family:var(--mono);font-weight:600">R$ '+val.toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span>'
       +'</div></div>'+_racaoPersDetalheHtml(r)+'</div>';
   }).join(''):'<div style="font-size:13px;color:var(--muted)">Nenhuma fabricação este mês.</div>';
+  const racaoMudaMes=racaoMes.filter(r=>r.muda_id).reduce((a,r)=>a+(parseFloat(r.valor_mistura||0)*parseFloat(r.num_misturas||1)),0);
+  if(racaoMudaMes>0)racaoDiv.innerHTML+='<div style="font-size:12px;font-family:var(--mono);color:var(--amber);padding:6px 0">Dos quais, ração da muda: R$ '+racaoMudaMes.toLocaleString('pt-BR',{minimumFractionDigits:2})+'</div>';
   panel.appendChild(ccCard('Custo — Ração','var(--blue)',racaoDiv.innerHTML,racaoTotal,'Custo total ração'));
 
   // ── DESPESAS ──────────────────────────────────────
@@ -7378,14 +7725,20 @@ function abrirCCMes(gid,loteId,ano,mes){
   const salHtml=(salHtmlData.length?salHtmlData.map(s=>'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span>'+(s.usuario_nome||s.descricao||'')+'</span><div style="display:flex;align-items:center;gap:6px"><span style="font-family:var(--mono);font-weight:600;color:var(--red)">R$ '+parseFloat(s.valor||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span><button onclick="deletarSalario('+s.id+')" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button></div></div>').join(''):'<div style="font-size:13px;color:var(--muted)">Nenhum salário lançado. Lance em Dep. Pessoal → Salários.</div>');
   panel.appendChild(ccCard('Custo — Salários','var(--red)',salHtml,salTotal,'Total salários'));
 
-  // ── MÉTRICAS DE PRODUCAO (só Pedra Bonita) ────────────────
-  if(gid===ENTREPOSTO_GALPAO){
+  // ── EMBALAGEM (insumos via empenho, apropriados pelo mês da venda e pela procedência) ──
+  const embMes=embalagemLoteMes(loteId,ano,mes);
+  panel.appendChild(ccCard('Custo — Embalagem','var(--green)',embalagemCardHtml(embMes),embMes.total,'Total embalagem'));
+
+  // ── MÉTRICAS DE PRODUCAO (todos os galpões; classificação por tipo só em Pedra Bonita) ────────────────
+  {
+    const ehPB=gid===ENTREPOSTO_GALPAO;
     const metricsCard=document.createElement('div');metricsCard.className='form-card';metricsCard.style.marginBottom='10px';
 
     // Calcular total de ovos produzidos no mes (registros de postura do PB)
     const diasDoMes=new Date(ano,mes,0).getDate();
     const regsMes=histCache.filter(r=>{
-      if(r.galpao_id!==ENTREPOSTO_GALPAO)return false;
+      if(r.galpao_id!==gid)return false;
+      if(r.lote_id!=null&&loteId!=null&&r.lote_id!==loteId)return false;
       const parts=(r.data_registro||'').split('/');
       if(parts.length!==3)return false;
       return parseInt(parts[2])===ano&&parseInt(parts[1])===mes;
@@ -7411,7 +7764,7 @@ function abrirCCMes(gid,loteId,ano,mes){
 
     // Consumo de racao no mes (somando consumo diario de cada dia)
     let consumoTotalMes=0;
-    const fabs=racaoCache.filter(r=>r.galpao_destino_id===ENTREPOSTO_GALPAO&&r.tipo==='Postura')
+    const fabs=racaoCache.filter(r=>r.galpao_destino_id===gid&&r.tipo==='Postura'&&(r.lote_id==null||loteId==null||r.lote_id===loteId))
       .sort((a,b)=>new Date(a.data_fabricacao)-new Date(b.data_fabricacao));
     function getConsumoMesDia(dateStr){
       if(!fabs.length)return 0;
@@ -7462,8 +7815,10 @@ function abrirCCMes(gid,loteId,ano,mes){
     // Custos base para custo/ovo
     const despDiretasMes=despesasC.filter(d=>d.lote_id===loteId&&parseInt(d.ano)===ano&&parseInt(d.mes)===mes&&d.categoria!=='Salario'&&(d.tipo_despesa==='direta'||!d.tipo_despesa));
     const despDiretasTotal=despDiretasMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0);
+    // Embalagem: custo REAL por caixa embalada (insumos ÷ caixas efetivamente empenhadas e apropriadas ao lote)
+    const embPorCaixa=embMes.ovosEmb>0?embMes.total/(embMes.ovosEmb/360):0;
     const custoOvo=totalOvosMes>0&&consumoTotalMes>0
-      ?(despDiretasTotal+racaoTotal+salTotal)/totalOvosMes
+      ?(despDiretasTotal+racaoTotal+salTotal)/totalOvosMes+embPorCaixa/360
       :null;
     const custoCaixa=custoOvo!=null?custoOvo*360:null;
 
@@ -7482,6 +7837,29 @@ function abrirCCMes(gid,loteId,ano,mes){
       tiposHtml='<div style="font-size:11px;font-family:var(--mono);color:var(--muted);padding-left:10px">Sem empenhos neste mês</div>';
     }
 
+    // Composição de custos de UMA CAIXA (360 ovos): pizza
+    let fatiasHtml='';
+    if(totalOvosMes>0){
+      const porCx=v=>v/totalOvosMes*360;
+      const comp=[['Ração',porCx(racaoTotal),'#2F6DB5'],['Salários',porCx(salTotal),'#D1495B'],['Despesas diretas',porCx(despDiretasTotal),'#E9A23B'],['Embalagem',embPorCaixa,'#2D6A4F']].filter(c=>c[1]>0.000001);
+      const totComp=comp.reduce((a,c)=>a+c[1],0);
+      if(totComp>0){
+        let ang=-Math.PI/2;const R=70,C=80;
+        const fatias=comp.map(c=>{
+          const frac=c[1]/totComp;
+          if(frac>=0.9999)return '<circle cx="'+C+'" cy="'+C+'" r="'+R+'" fill="'+c[2]+'"><title>'+c[0]+'</title></circle>';
+          const a2=ang+frac*2*Math.PI;
+          const x1=C+R*Math.cos(ang),y1=C+R*Math.sin(ang),x2=C+R*Math.cos(a2),y2=C+R*Math.sin(a2);
+          const d='M'+C+','+C+' L'+x1.toFixed(2)+','+y1.toFixed(2)+' A'+R+','+R+' 0 '+(frac>0.5?1:0)+' 1 '+x2.toFixed(2)+','+y2.toFixed(2)+' Z';
+          ang=a2;
+          return '<path d="'+d+'" fill="'+c[2]+'" stroke="var(--card)" stroke-width="1.5"><title>'+c[0]+'</title></path>';
+        }).join('');
+        fatiasHtml='<div style="padding:8px 0;border-bottom:1px solid var(--border)"><div style="font-size:13px;color:var(--muted);margin-bottom:6px">Composição de custos de uma caixa</div>'
+          +'<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap"><svg viewBox="0 0 160 160" width="140" height="140" role="img" aria-label="Composição de custos de uma caixa">'+fatias+'</svg>'
+          +'<div style="flex:1;min-width:170px">'+comp.map(c=>'<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-family:var(--mono);padding:3px 0"><span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:'+c[2]+';margin-right:6px"></span>'+c[0]+'</span><span>R$ '+c[1].toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2})+' · '+(c[1]/totComp*100).toFixed(1)+'%</span></div>').join('')
+          +'<div style="display:flex;justify-content:space-between;font-size:12px;font-family:var(--mono);font-weight:600;padding-top:5px;margin-top:3px;border-top:1px solid var(--border)"><span>Total por caixa</span><span>R$ '+totComp.toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2})+'</span></div></div></div></div>';
+      }
+    }
     const temDados=totalOvosMes>0||consumoTotalMes>0;
     metricsCard.innerHTML='<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">'
       +'<span style="width:10px;height:10px;border-radius:50%;background:var(--blue);display:inline-block"></span>'
@@ -7493,10 +7871,10 @@ function abrirCCMes(gid,loteId,ano,mes){
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
         +'<span style="font-size:13px;color:var(--muted)">Total de ovos produzidos</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+totalOvosMes.toLocaleString('pt-BR')+' ovos</span></div>'
-        // Tipos de ovo
-        +'<div style="padding:6px 0;border-bottom:1px solid var(--border)">'
+        // Tipos de ovo (via empenho: só Pedra Bonita; o empenho é do entreposto, não do galpão)
+        +(ehPB?'<div style="padding:6px 0;border-bottom:1px solid var(--border)">'
         +'<div style="font-size:13px;color:var(--muted);margin-bottom:4px">Classificação por tipo (via empenho)</div>'
-        +tiposHtml+'</div>'
+        +tiposHtml+'</div>':'')
         // Consumo de racao
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
         +'<span style="font-size:13px;color:var(--muted)">Consumo total de ração</span>'
@@ -7509,6 +7887,7 @@ function abrirCCMes(gid,loteId,ano,mes){
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
         +'<span style="font-size:13px;color:var(--muted)">Valor de ração / galinha (mês)</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+fmtR(valorRacaoGalinha)+'</span></div>'
+        +fatiasHtml
         // Custo/ovo
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
         +'<span style="font-size:13px;color:var(--muted)">Custo para produzir 1 ovo</span>'
@@ -7517,7 +7896,7 @@ function abrirCCMes(gid,loteId,ano,mes){
         +'<div style="display:flex;justify-content:space-between;padding:6px 0">'
         +'<span style="font-size:13px;color:var(--muted)">Custo de uma caixa (360 ovos)</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+fmtR(custoCaixa)+'</span></div>'
-        +'<div style="font-size:10px;font-family:var(--mono);color:var(--muted);margin-top:4px">Base: despesas diretas + ração + salários. Média: '+Math.round(mediaGalinhas).toLocaleString('pt-BR')+' galinhas · R$ '+fmt(custoMedioKg)+'/kg ração</div>'
+        +'<div style="font-size:10px;font-family:var(--mono);color:var(--muted);margin-top:4px">Base: despesas diretas + ração + salários (por ovo produzido) + embalagem (custo real por caixa embalada). Média: '+Math.round(mediaGalinhas).toLocaleString('pt-BR')+' galinhas · R$ '+fmt(custoMedioKg)+'/kg ração</div>'
         +'</div>'
         :'<div style="font-size:13px;color:var(--muted)">Não há dados suficientes para mostrar métricas para este mês.</div>'
       );
@@ -7525,7 +7904,7 @@ function abrirCCMes(gid,loteId,ano,mes){
   }
 
   // ── RESULTADO ─────────────────────────────────────
-  const custosTotal=racaoTotal+despTotal+salTotal;
+  const custosTotal=racaoTotal+despTotal+salTotal+embMes.total;
   const resultado=receitaTotal-custosTotal;
   const resCard=document.createElement('div');resCard.className='form-card';
   resCard.style.background=resultado>=0?'var(--green-pale)':'var(--red-pale)';
@@ -9208,7 +9587,7 @@ function renderEntDiario(el){
     const isFuture=dateStr>today;
     const isBeforeStart=dateStr<startIso;
     const hasData=entrepostoDiarioC.some(r=>r.data===dateStr);
-    const hasEmpenho=entrepostoEmpenhoC.some(e=>e.data===dateStr);
+    const hasEmpenho=entrepostoEmpenhoC.some(e=>e.data===dateStr&&_entrepostoDoEmpenho(e)==='grota');
 
     const cell=document.createElement('div');
     cell.style.cssText='padding:4px 2px;border-radius:6px;font-size:12px;font-family:var(--mono);text-align:center;position:relative;'
@@ -9427,7 +9806,7 @@ function renderEntDiario(el){
   el.appendChild(empBtn);
 
   // ── Empenhos do dia ────────────────────────────────────────────────────────
-  const empDia=entrepostoEmpenhoC.filter(e=>e.data===data);
+  const empDia=entrepostoEmpenhoC.filter(e=>e.data===data&&_entrepostoDoEmpenho(e)==='grota');
   if(empDia.length){
     const title=document.createElement('div');title.className='form-card-title';title.style.marginTop='14px';
     title.innerHTML='<span class="dot" style="background:var(--amber)"></span>Empenhos do dia';
@@ -9437,8 +9816,9 @@ function renderEntDiario(el){
       const nomeLimpo=(emp.produto_nome||'').replace(/\s*\(Caixa \(360 ovos\)\).*/g,' (Caixa)').replace(/\s*\(Pente \(30 ovos\)\).*/g,' (Pente)').trim();
       row.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-weight:500;font-size:13px">'+nomeLimpo+'</div>'
-        +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+emp.quantidade+' '+emp.unidade+' ('+emp.ovos_equivalentes.toLocaleString('pt-BR')+' ovos)'+(emp.obs?' · '+emp.obs:'')+'</div></div>'
+        +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+emp.quantidade+' '+emp.unidade+' ('+emp.ovos_equivalentes.toLocaleString('pt-BR')+' ovos)'+(emp.obs?' · '+emp.obs:'')+'</div><div style="margin-top:3px">'+empenhoBadgeHtml(emp)+'</div></div>'
         +'<div style="display:flex;gap:6px">'
+        +'<button onclick="abrirModalVincularEmpenho(\''+emp.id+'\')" style="font-size:10px;background:var(--amber-pale);color:var(--amber);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">vínculo</button>'
         +'<button id="edit-emp-'+emp.id+'" style="font-size:10px;background:var(--blue-pale);color:var(--blue);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">editar</button>'
         +'<button id="del-emp-'+emp.id+'" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button>'
         +'</div>'
@@ -9451,6 +9831,8 @@ function renderEntDiario(el){
       if(editBtn){const _emp=emp,_el=el;editBtn.onclick=()=>abrirModalEmpenho(_emp.data,calcOvosDisponiveisEditar(_emp.data,_emp.id),_emp);}
     });
   }
+
+  renderEmpenhosAbertos(el,'grota');
 
   // Save computed values back to DB if not yet saved
   if(!reg)salvarEntDiario(data,{estoque_racao_kg:estoqueRacao,racao_adicionada_kg:racaoAdicionada,consumo_medio_kg:consumoMedio,qtd_ovos_pentes:qtdOvosPentes,qtd_ovos_unidade:qtdOvosUnidade,estoque_ovos_pentes:estoqueOvos,estoque_ovos_unidade:estoqueOvos*30,ovos_empenhados_pentes:ovosEmpenhados});
@@ -9489,8 +9871,444 @@ function calcOvosDia(data, lote){
   return reg.reduce((a,r)=>a+(parseInt(r.total_pentes)||0),0);
 }
 
+// =====================================================================
+// EMPENHO <-> VENDA (vinculos parciais) + CUSTO DE EMBALAGEM + FITA
+// ---------------------------------------------------------------------
+// - O empenho e a fonte da BAIXA de estoque (caixa/pente/separador/fita). A venda e so um vinculo.
+// - empenho_vinculos: 1 empenho pode ter varios vinculos parciais (saldo = quantidade - vinculado).
+//   Empenhos antigos com entreposto_empenho.venda_id e sem linhas em empenho_vinculos contam como
+//   vinculo INTEIRO (legado) — nao precisa migrar nada.
+// - Custo do empenho = soma das baixas de insumo valorizadas pelo PEPS (replay em memoria, nada e gravado).
+// - O custo vai para o lote pela PROCEDENCIA do item da venda, no MES DA VENDA (inclusive lote encerrado).
+// - Empenho sem venda (ou parte sem lote) fica "nao apropriado": nao entra em nenhum lote. Venda sem empenho e normal.
+// =====================================================================
+let empenhoVinculosC=[];   // linhas de empenho_vinculos
+let _insMovs=null;         // saidas de insumo de producao (cache), null = nao carregado
+let _empCusto=null;        // Map empenho_id -> {total, itens:[{produto_id,nome,categoria,qtd,custo}], estimado}
+
+const _eqId=(a,b)=>a!=null&&b!=null&&String(a)===String(b);
+function _usuarioNomeAtual(){return(typeof currentUser!=='undefined'&&currentUser)?(currentUser.adm?'ADM':currentUser.nome||'Desconhecido'):'Desconhecido';}
+function _embR(v){return 'R$ '+(parseFloat(v)||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function _embN(v,d){return(parseFloat(v)||0).toLocaleString('pt-BR',{minimumFractionDigits:d==null?0:d,maximumFractionDigits:d==null?2:d});}
+function _vendaDataFmt(v){try{return parseDateBR(v.data_venda).toLocaleDateString('pt-BR');}catch(e){return '-';}}
+function _fatorItemVenda(produto){const s=String(produto||'');return s.includes('Caixa')?360:s.includes('Pente')?30:1;}
+function _entrepostoDoEmpenho(emp){return(emp&&emp.entreposto)==='matriz'?'matriz':'grota';}
+
+// ── Vinculos ─────────────────────────────────────────────────────────────
+function empVinculosEfetivos(emp){
+  if(!emp)return[];
+  const rows=empenhoVinculosC.filter(v=>_eqId(v.empenho_id,emp.id)&&vendasC.some(x=>_eqId(x.id,v.venda_id)));
+  if(rows.length)return rows;
+  if(emp.venda_id&&vendasC.some(x=>_eqId(x.id,emp.venda_id)))
+    return[{_legado:true,id:null,empenho_id:emp.id,venda_id:emp.venda_id,item_idx:null,venda_item_id:null,quantidade:parseFloat(emp.quantidade)||0}];
+  return[];
+}
+function empQtdVinculada(emp){return empVinculosEfetivos(emp).reduce((a,v)=>a+(parseFloat(v.quantidade)||0),0);}
+function empSaldo(emp){return Math.max(0,(parseFloat(emp.quantidade)||0)-empQtdVinculada(emp));}
+
+function empenhoBadgeHtml(emp){
+  const vin=empVinculosEfetivos(emp);
+  const saldo=empSaldo(emp);
+  const tag=(txt,bg,cor)=>'<span class="tag" style="background:'+bg+';color:'+cor+'">'+txt+'</span>';
+  if(!vin.length)return tag('Em aberto (sem venda)','var(--amber-pale)','var(--amber)');
+  const nums=vin.map(v=>{const ve=vendasC.find(x=>_eqId(x.id,v.venda_id));return '#'+((ve&&ve.numero_venda)||v.venda_id);}).join(', ');
+  if(saldo>0.0001)return tag('Parcial · saldo '+_embN(saldo)+' · venda '+nums,'var(--amber-pale)','var(--amber)');
+  return tag('Vinculado à venda '+nums,'var(--green-pale)','var(--green)');
+}
+
+async function vincularEmpenho(empId,vendaId,itemIdx,qtd){
+  if(window._vinculandoEmp)return false;
+  window._vinculandoEmp=true;
+  try{
+    const emp=entrepostoEmpenhoC.find(e=>_eqId(e.id,empId));
+    if(!emp){toast('Empenho não encontrado.',true);return false;}
+    qtd=parseFloat(qtd);
+    if(!(qtd>0)){toast('Informe a quantidade a vincular.',true);return false;}
+    // Relê do banco (nunca confia só no cache): evita dois vínculos estourarem o saldo
+    const rows=await supa.get('empenho_vinculos?empenho_id=eq.'+empId);
+    if(rows===null){toast('Não foi possível conferir os vínculos do empenho. Verifique a conexão e se o SQL do empenho já foi executado.',true);return false;}
+    const legado=(!rows.length&&emp.venda_id&&vendasC.some(x=>_eqId(x.id,emp.venda_id)))?(parseFloat(emp.quantidade)||0):0;
+    const jaVinc=rows.reduce((a,r)=>a+(parseFloat(r.quantidade)||0),0)+legado;
+    const total=parseFloat(emp.quantidade)||0;
+    if(qtd>total-jaVinc+0.0001){toast('Saldo disponível do empenho: '+_embN(Math.max(0,total-jaVinc))+' '+emp.unidade+'.',true);return false;}
+    const itens=vendasItensC.filter(i=>_eqId(i.venda_id,vendaId));
+    const it=(itemIdx!=null&&itemIdx>=0)?itens[itemIdx]:null;
+    const res=await supa.post('empenho_vinculos',{empenho_id:empId,venda_id:vendaId,item_idx:(itemIdx!=null&&itemIdx>=0)?itemIdx:null,venda_item_id:it?it.id:null,quantidade:qtd,vinculado_por:_usuarioNomeAtual()});
+    if(res===null||!res[0]){toast('Não foi possível vincular o empenho.',true);return false;}
+    const depois=await supa.get('empenho_vinculos?empenho_id=eq.'+empId);
+    if(depois!==null){
+      const soma=depois.reduce((a,r)=>a+(parseFloat(r.quantidade)||0),0)+legado;
+      if(soma>total+0.0001){
+        await supa.del('empenho_vinculos?id=eq.'+res[0].id);
+        toast('Outro vínculo foi feito ao mesmo tempo e o saldo acabou. Nada foi alterado.',true);
+        return false;
+      }
+      empenhoVinculosC=empenhoVinculosC.filter(v=>!_eqId(v.empenho_id,empId)).concat(depois);
+    } else empenhoVinculosC.push(res[0]);
+    return true;
+  }finally{window._vinculandoEmp=false;}
+}
+
+async function desvincularEmpenho(vin){
+  if(!confirm('Desvincular este empenho da venda?\n\nO estoque de insumos NÃO muda (a embalagem já foi gasta). Só o custo de embalagem deixa de ir para o lote.'))return false;
+  if(vin.id){
+    const r=await supa.del('empenho_vinculos?id=eq.'+vin.id);
+    if(r===null){toast('Não foi possível desvincular (falha de conexão).',true);return false;}
+    empenhoVinculosC=empenhoVinculosC.filter(v=>!_eqId(v.id,vin.id));
+  } else {
+    const r=await supa.patch('entreposto_empenho?id=eq.'+vin.empenho_id,{venda_id:null});
+    if(r===null){toast('Não foi possível desvincular (falha de conexão).',true);return false;}
+    entrepostoEmpenhoC=entrepostoEmpenhoC.map(e=>_eqId(e.id,vin.empenho_id)?{...e,venda_id:null}:e);
+  }
+  toast('Empenho desvinculado.');
+  return true;
+}
+
+// Itens da venda tem ids novos a cada edicao (a tela apaga e recria): reaponta pelo indice da linha.
+async function _remapVinculosItens(vid){
+  const mine=empenhoVinculosC.filter(v=>_eqId(v.venda_id,vid));
+  if(!mine.length)return;
+  const itens=vendasItensC.filter(i=>_eqId(i.venda_id,vid));
+  for(const v of mine){
+    if(v.item_idx==null)continue;
+    const it=itens[v.item_idx];
+    const novo=it?it.id:null;
+    if(_eqId(novo,v.venda_item_id))continue;
+    const r=await supa.patch('empenho_vinculos?id=eq.'+v.id,{venda_item_id:novo});
+    if(r!==null)empenhoVinculosC=empenhoVinculosC.map(x=>_eqId(x.id,v.id)?{...x,venda_item_id:novo}:x);
+  }
+}
+
+function _empRefreshUI(){
+  try{renderProducao();}catch(e){}
+  const empSec=document.getElementById('v-empenho-section');
+  if(empSec&&empSec.style.display!=='none'&&typeof renderVendaEmpenhos==='function')renderVendaEmpenhos();
+  if(window._editVendaId&&document.getElementById('ev-empenhos'))renderEvEmpenhos(window._editVendaId);
+}
+
+// Modal: vinculos de um empenho + formulario para vincular a uma venda existente
+function abrirModalVincularEmpenho(empId){
+  const emp=entrepostoEmpenhoC.find(e=>_eqId(e.id,empId));if(!emp)return;
+  const nome=(emp.produto_nome||'').replace(/\s*\(.*?\)/g,'').trim();
+  const vin=empVinculosEfetivos(emp);
+  const saldo=empSaldo(emp);
+  let body='<div style="font-size:13px;margin-bottom:8px"><strong>'+nome+'</strong><div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(emp.data)+' · '+_embN(emp.quantidade)+' '+emp.unidade+' · saldo em aberto: '+_embN(saldo)+'</div></div>';
+  if(vin.length){
+    body+='<div class="field-label">Vínculos atuais</div>';
+    body+=vin.map((v,i)=>{
+      const ve=vendasC.find(x=>_eqId(x.id,v.venda_id));
+      return '<div style="display:flex;align-items:center;gap:8px;font-size:12px;font-family:var(--mono);background:var(--green-pale);border-radius:8px;padding:6px 8px;margin-bottom:4px">'
+        +'<span style="flex:1">Venda #'+((ve&&ve.numero_venda)||v.venda_id)+' · '+(ve?(ve.cliente||'Cliente')+' · '+_vendaDataFmt(ve):'')+' · '+_embN(v.quantidade)+' '+emp.unidade+(v.item_idx==null?' · (venda inteira)':'')+'</span>'
+        +'<button class="g-btn" style="background:var(--red-pale);color:var(--red)" data-desv="'+i+'">desvincular</button></div>';
+    }).join('');
+  }
+  if(saldo>0.0001){
+    body+='<div class="field-label" style="margin-top:10px">Vincular a uma venda existente</div>'
+      +'<input class="field-input" id="vm-busca" placeholder="Buscar por cliente ou nº da venda..." style="margin-bottom:6px">'
+      +'<select class="field-input" id="vm-venda" style="margin-bottom:6px"></select>'
+      +'<div class="field-label">Item da venda correspondente</div><select class="field-input" id="vm-item" style="margin-bottom:6px"></select>'
+      +'<div class="field-label">Quantidade a vincular ('+emp.unidade+')</div><input class="field-input" id="vm-qtd" type="number" min="0" step="any" value="'+saldo+'">'
+      +'<div id="vm-aviso" style="font-size:11px;font-family:var(--mono);color:var(--amber);margin-top:6px"></div>';
+  } else {
+    body+='<div style="font-size:12px;color:var(--muted);margin-top:8px">Este empenho já está totalmente vinculado.</div>';
+  }
+  const mod=_mudaModal('Vínculo do empenho com a venda',body,'Vincular',async()=>{
+    if(saldo<=0.0001)return false;
+    const q=id=>mod.box.querySelector('#'+id);
+    const vid=q('vm-venda').value;if(!vid){toast('Selecione a venda.',true);return false;}
+    const venda=vendasC.find(x=>String(x.id)===vid);
+    const itemIdx=q('vm-item').value===''?null:parseInt(q('vm-item').value);
+    const ok=await vincularEmpenho(emp.id,venda.id,itemIdx,q('vm-qtd').value);
+    if(!ok)return false;
+    toast('Empenho vinculado à venda!');
+    _empRefreshUI();
+  });
+  mod.box.querySelector('#mm-cancel').textContent='Fechar';
+  if(saldo<=0.0001)mod.box.querySelector('#mm-ok').style.display='none';
+  mod.box.querySelectorAll('[data-desv]').forEach(b=>{
+    b.onclick=async()=>{
+      const v=vin[parseInt(b.dataset.desv)];
+      if(await desvincularEmpenho(v)){mod.close();_empRefreshUI();abrirModalVincularEmpenho(emp.id);}
+    };
+  });
+  if(saldo<=0.0001)return;
+  const q=id=>mod.box.querySelector('#'+id);
+  const vendasOrd=vendasC.slice().sort((a,b)=>parseDateBR(b.data_venda)-parseDateBR(a.data_venda));
+  const preencherVendas=()=>{
+    const t=(q('vm-busca').value||'').toLowerCase().trim();
+    const lista=vendasOrd.filter(v=>!t||(String(v.cliente||'').toLowerCase().includes(t)||String(v.numero_venda||'').toLowerCase().includes(t))).slice(0,80);
+    q('vm-venda').innerHTML='<option value="">Selecione a venda...</option>'+lista.map(v=>'<option value="'+v.id+'">'+_vendaDataFmt(v)+' · #'+(v.numero_venda||v.id)+' · '+(v.cliente||'Sem cliente')+' · '+_embR(v.valor_total)+'</option>').join('');
+    preencherItens();
+  };
+  const preencherItens=()=>{
+    const vid=q('vm-venda').value;
+    const itens=vid?vendasItensC.filter(i=>String(i.venda_id)===vid):[];
+    const alvo=emp.unidade==='caixa'?'Caixa':emp.unidade==='pente'?'Pente':'';
+    let padrao=itens.findIndex(i=>String(i.produto||'').includes(alvo)&&nome&&String(i.produto||'').toLowerCase().includes(nome.toLowerCase().slice(0,8)));
+    if(padrao<0)padrao=itens.findIndex(i=>alvo&&String(i.produto||'').includes(alvo));
+    if(padrao<0)padrao=0;
+    q('vm-item').innerHTML=(itens.length?'':'<option value="">(selecione a venda)</option>')+itens.map((i,idx)=>'<option value="'+idx+'"'+(idx===padrao?' selected':'')+'>'+String(i.produto||'').replace(/\s*\(Caixa \(360 ovos\)\)/g,' (Caixa)').replace(/\s*\(Pente \(30 ovos\)\)/g,' (Pente)')+' — '+_embN(i.quantidade)+'</option>').join('');
+    avisar();
+  };
+  const avisar=()=>{
+    const vid=q('vm-venda').value;const idx=q('vm-item').value;
+    const qt=parseFloat(q('vm-qtd').value)||0;
+    let msg='';
+    if(vid&&idx!==''){
+      const it=vendasItensC.filter(i=>String(i.venda_id)===vid)[parseInt(idx)];
+      if(it&&Math.abs((parseFloat(it.quantidade)||0)-qt)>0.0001)msg='⚠ O item da venda tem '+_embN(it.quantidade)+' e você está vinculando '+_embN(qt)+' '+emp.unidade+'. Pode vincular, só confira.';
+    }
+    q('vm-aviso').textContent=msg;
+  };
+  q('vm-busca').addEventListener('input',preencherVendas);
+  q('vm-venda').addEventListener('change',preencherItens);
+  q('vm-item').addEventListener('change',avisar);
+  q('vm-qtd').addEventListener('input',avisar);
+  preencherVendas();
+}
+
+// Secao "Empenhos" dentro de Editar venda (vinculo imediato, independente do botao Salvar)
+function renderEvEmpenhos(vid){
+  const el=document.getElementById('ev-empenhos');if(!el)return;
+  const itens=vendasItensC.filter(i=>_eqId(i.venda_id,vid));
+  const nomeItem=i=>String(i||'').replace(/\s*\(Caixa \(360 ovos\)\)/g,' (Caixa)').replace(/\s*\(Pente \(30 ovos\)\)/g,' (Pente)');
+  const vinculados=[];
+  entrepostoEmpenhoC.forEach(emp=>empVinculosEfetivos(emp).forEach(v=>{if(_eqId(v.venda_id,vid))vinculados.push({emp,v});}));
+  let h='';
+  if(vinculados.length){
+    h+=vinculados.map(({emp,v},i)=>{
+      const it=v.item_idx!=null?itens[v.item_idx]:null;
+      return '<div style="display:flex;align-items:center;gap:8px;font-size:12px;font-family:var(--mono);background:var(--green-pale);border-radius:8px;padding:6px 8px;margin-bottom:4px">'
+        +'<span style="flex:1">'+fmtD(emp.data)+' · '+(emp.produto_nome||'').replace(/\s*\(.*?\)/g,'').trim()+' · '+_embN(v.quantidade)+' '+emp.unidade+(it?' → '+nomeItem(it.produto):' (venda inteira)')+'</span>'
+        +'<button class="g-btn" style="background:var(--red-pale);color:var(--red)" data-vd="'+i+'">desvincular</button></div>';
+    }).join('');
+  } else h+='<div style="font-size:12px;color:var(--muted);margin-bottom:6px">Nenhum empenho vinculado a esta venda (tudo bem: o custo de embalagem simplesmente não é apropriado).</div>';
+  const abertos=entrepostoEmpenhoC.filter(e=>empSaldo(e)>0.0001).sort((a,b)=>String(b.data).localeCompare(String(a.data))).slice(0,40);
+  if(abertos.length){
+    h+='<details style="margin-top:6px"><summary style="font-size:12px;cursor:pointer;color:var(--amber)">+ Vincular empenho em aberto ('+abertos.length+')</summary><div id="ev-emp-lista" style="margin-top:6px"></div></details>';
+  }
+  el.innerHTML=h;
+  el.querySelectorAll('[data-vd]').forEach(b=>{
+    b.onclick=async()=>{const x=vinculados[parseInt(b.dataset.vd)];if(await desvincularEmpenho(x.v)){renderEvEmpenhos(vid);try{renderProducao();}catch(e){}}};
+  });
+  const lista=el.querySelector('#ev-emp-lista');
+  if(lista)abertos.forEach(emp=>{
+    const saldo=empSaldo(emp);
+    const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;gap:6px;margin-bottom:6px;padding:6px 8px;background:var(--amber-pale);border-radius:8px;flex-wrap:wrap';
+    const alvo=emp.unidade==='caixa'?'Caixa':emp.unidade==='pente'?'Pente':'';
+    let padrao=itens.findIndex(i=>alvo&&String(i.produto||'').includes(alvo));if(padrao<0)padrao=0;
+    row.innerHTML='<div style="flex:1;min-width:150px;font-size:12px"><div style="font-weight:500">'+(emp.produto_nome||'').replace(/\s*\(.*?\)/g,'').trim()+'</div><div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(emp.data)+' · saldo '+_embN(saldo)+' '+emp.unidade+(_entrepostoDoEmpenho(emp)==='matriz'?' · Matriz':' · Grota')+'</div></div>'
+      +'<select class="field-input" style="width:auto;font-size:11px">'+itens.map((i,idx)=>'<option value="'+idx+'"'+(idx===padrao?' selected':'')+'>'+nomeItem(i.produto)+'</option>').join('')+'</select>'
+      +'<input type="number" min="0" step="any" value="'+saldo+'" style="width:64px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:3px 6px;text-align:right">'
+      +'<button class="g-btn g-btn-edit">Vincular</button>';
+    row.querySelector('button').onclick=async()=>{
+      const idx=parseInt(row.querySelector('select').value);const qt=row.querySelector('input').value;
+      const it=itens[idx];
+      if(it&&Math.abs((parseFloat(it.quantidade)||0)-(parseFloat(qt)||0))>0.0001&&!confirm('O item da venda tem '+_embN(it.quantidade)+' e você está vinculando '+_embN(qt)+' '+emp.unidade+'. Vincular assim mesmo?'))return;
+      if(await vincularEmpenho(emp.id,vid,isNaN(idx)?null:idx,qt)){toast('Empenho vinculado!');renderEvEmpenhos(vid);try{renderProducao();}catch(e){}}
+    };
+    lista.appendChild(row);
+  });
+}
+
+// Lista de empenhos em aberto (com saldo) para um entreposto — usada nas telas de Producao
+function renderEmpenhosAbertos(el,entreposto){
+  const abertos=entrepostoEmpenhoC.filter(e=>_entrepostoDoEmpenho(e)===entreposto&&empSaldo(e)>0.0001).sort((a,b)=>String(b.data).localeCompare(String(a.data)));
+  if(!abertos.length)return;
+  const box=document.createElement('details');box.style.marginTop='14px';
+  const totalCusto=abertos.reduce((a,e)=>a+(_empCusto?empCusto(e).total*(empSaldo(e)/(parseFloat(e.quantidade)||1)):0),0);
+  box.innerHTML='<summary style="font-size:13px;font-weight:600;cursor:pointer;color:var(--amber)">Empenhos em aberto, sem venda ('+abertos.length+')'+(totalCusto>0?' · embalagem ≈ '+_embR(totalCusto):'')+'</summary>'
+    +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin:6px 0">Enquanto não vinculados a uma venda, o custo de embalagem deles não entra em nenhum lote.</div><div class="emp-abertos-list"></div>';
+  const lista=box.querySelector('.emp-abertos-list');
+  abertos.slice(0,60).forEach(emp=>{
+    const row=document.createElement('div');row.className='history-item';row.style.marginBottom='6px';
+    row.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div style="font-weight:500;font-size:13px">'+(emp.produto_nome||'').replace(/\s*\(.*?\)/g,'').trim()+'</div>'
+      +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(emp.data)+' · '+_embN(emp.quantidade)+' '+emp.unidade+'</div><div style="margin-top:3px">'+empenhoBadgeHtml(emp)+'</div></div>'
+      +'<button class="g-btn g-btn-edit" onclick="abrirModalVincularEmpenho(\''+emp.id+'\')">vincular</button></div>';
+    lista.appendChild(row);
+  });
+  el.appendChild(box);
+}
+
+// ── Lotes aceitos na procedencia (ativos E encerrados) ────────────────────
+function _lotesParaProcedencia(dataIso){
+  const d=dataIso?String(dataIso).slice(0,10):null;
+  const cobre=l=>{
+    if(!d||!l.data_chegada)return false;
+    const ini=String(l.data_chegada).slice(0,10);
+    const fim=l.data_encerramento?String(l.data_encerramento).slice(0,10):'9999-12-31';
+    return d>=ini&&d<=fim;
+  };
+  return lotesC.filter(l=>l.galpao_id).slice().sort((a,b)=>{
+    const ca=cobre(a)?0:1,cb=cobre(b)?0:1;if(ca!==cb)return ca-cb;
+    if((a.status==='ativo')!==(b.status==='ativo'))return a.status==='ativo'?-1:1;
+    return String(b.data_chegada||'').localeCompare(String(a.data_chegada||''));
+  });
+}
+function _loteOptLabel(l){
+  const g=GALPOES.find(x=>x.id===l.galpao_id);
+  return '<option value="'+l.id+'">'+(l.codigo||l.id)+' — '+(g?g.nome:l.galpao_id)+(l.status==='ativo'?'':' (encerrado)')+'</option>';
+}
+
+// ── Custo dos empenhos (PEPS em memoria) ──────────────────────────────────
+function _insProdutosIds(){return produtosC.filter(p=>p.tipo==='Insumo producao'||p.natureza==='Insumos producao').map(p=>p.id);}
+
+async function embalagemCarregar(){
+  const ids=_insProdutosIds();
+  if(!ids.length){_insMovs=[];_empCusto=_empCustoBuild();return true;}
+  const r=await supa.getAll('estoque_movimentos?cancelado=eq.false&tipo_movimento=eq.saida&produto_id=in.('+ids.join(',')+')&select=id,produto_id,quantidade,created_at,entreposto,origem,origem_id&order=created_at.asc');
+  if(r===null)return false;
+  _insMovs=r;_empCusto=_empCustoBuild();return true;
+}
+// Se o custo ainda nao foi calculado, carrega e re-executa a tela. Retorna true se deve parar (vai re-executar).
+function _embalagemEsperar(retry){
+  if(_empCusto)return false;
+  embalagemCarregar().then(ok=>{
+    if(!ok){_insMovs=[];_empCusto=_empCustoBuild();toast('Custo de embalagem indisponível (falha de conexão). Os valores abaixo não incluem embalagem.',true);}
+    retry();
+  });
+  return true;
+}
+function _empCustoBuild(){
+  const map=new Map();
+  _insProdutosIds().forEach(pid=>{
+    const p=produtosC.find(x=>x.id===pid);
+    ['grota','matriz'].forEach(ent=>{
+      const lotes=comprasC.filter(c=>_eqId(c.produto_id,pid)&&(c.entreposto||'grota')===ent)
+        .map(c=>({restante:parseFloat(c.quantidade||0),custo:parseFloat(c.custo_unitario||0),ts:new Date(c.data_transacao+'T00:00:00').getTime()}));
+      const saidas=(_insMovs||[]).filter(m=>_eqId(m.produto_id,pid)&&(m.entreposto||'grota')===ent);
+      if(!saidas.length)return;
+      const eventos=[...lotes.map(l=>({t:'lote',ts:l.ts,l})),...saidas.map(s=>({t:'saida',ts:new Date(s.created_at).getTime(),s}))].sort((a,b)=>a.ts-b.ts);
+      const disp=[];let ultimoCusto=null;
+      eventos.forEach(ev=>{
+        if(ev.t==='lote'){disp.push(ev.l);ultimoCusto=ev.l.custo;return;}
+        let q=parseFloat(ev.s.quantidade||0),custo=0,estimado=false;
+        const qtd0=q;
+        for(const l of disp){if(q<=0)break;const u=Math.min(q,l.restante);l.restante=parseFloat((l.restante-u).toFixed(6));custo+=u*l.custo;q-=u;}
+        if(q>0.00001){const ref=ultimoCusto!=null?ultimoCusto:(parseFloat(p&&p.preco_referencia)||parseFloat(p&&p.custo_medio)||0);custo+=q*ref;estimado=true;}
+        if(ev.s.origem==='empenho'&&ev.s.origem_id!=null){
+          const k=String(ev.s.origem_id);
+          const e=map.get(k)||{total:0,itens:[],estimado:false};
+          e.total+=custo;e.estimado=e.estimado||estimado;
+          e.itens.push({produto_id:pid,nome:p?p.descricao:'Insumo',categoria:p?(p.categoria||''):'',qtd:qtd0,custo});
+          map.set(k,e);
+        }
+      });
+    });
+  });
+  return map;
+}
+function empCusto(emp){
+  const e=_empCusto&&emp?_empCusto.get(String(emp.id)):null;
+  return e||{total:0,itens:[],estimado:false};
+}
+
+// Divide o custo de UM vinculo entre os lotes, pela procedencia do item da venda.
+// Retorna {valor, porLote:{loteId:valor}, semLote, itens:[...proporcionais]}
+function _empAlocarVinculo(emp,vin){
+  const qEmp=parseFloat(emp.quantidade)||0;
+  const frac=qEmp>0?(parseFloat(vin.quantidade)||0)/qEmp:0;
+  const cu=empCusto(emp);
+  const valor=cu.total*frac;
+  const itensVenda=vendasItensC.filter(i=>_eqId(i.venda_id,vin.venda_id));
+  const item=(vin.item_idx!=null&&itensVenda[vin.item_idx])?itensVenda[vin.item_idx]:null;
+  const todas=vendaProcedenciaC.filter(p=>_eqId(p.venda_id,vin.venda_id));
+  let procs=item?todas.filter(p=>_eqId(p.venda_item_id,item.id)):todas;
+  let base=item?(parseFloat(item.quantidade)||0)*_fatorItemVenda(item.produto):itensVenda.reduce((a,i)=>a+(parseFloat(i.quantidade)||0)*_fatorItemVenda(i.produto),0);
+  if(item&&!procs.length&&todas.length){procs=todas;base=itensVenda.reduce((a,i)=>a+(parseFloat(i.quantidade)||0)*_fatorItemVenda(i.produto),0);}
+  const ovosP=p=>{const o=parseFloat(p.ovos_equivalentes);if(o>0)return o;const f=p.unidade==='caixa'?360:p.unidade==='pente'?30:1;return(parseFloat(p.quantidade)||0)*f;};
+  const somaP=procs.reduce((a,p)=>a+ovosP(p),0);
+  const denom=Math.max(base,somaP);
+  const porLote={};let alocado=0;
+  if(denom>0&&valor>0)procs.forEach(p=>{
+    const s=valor*ovosP(p)/denom;
+    porLote[p.lote_id]=(porLote[p.lote_id]||0)+s;alocado+=s;
+  });
+  return{valor,porLote,semLote:Math.max(0,valor-alocado),frac,itens:cu.itens.map(i=>({...i,custo:i.custo*frac,qtd:i.qtd*frac})),estimado:cu.estimado};
+}
+
+// Embalagem apropriada a um lote em um mes (mes da VENDA). Funciona para lote encerrado.
+function embalagemLoteMes(loteId,ano,mes){
+  const linhas=[];let total=0,ovosEmb=0;
+  entrepostoEmpenhoC.forEach(emp=>{
+    empVinculosEfetivos(emp).forEach(vin=>{
+      const v=vendasC.find(x=>_eqId(x.id,vin.venda_id));if(!v)return;
+      let d;try{d=parseDateBR(v.data_venda);}catch(e){return;}
+      if(d.getFullYear()!==ano||d.getMonth()+1!==mes)return;
+      const al=_empAlocarVinculo(emp,vin);
+      const meu=al.porLote[loteId]||0;
+      if(meu<=0.00001)return;
+      const k=meu/(al.valor||1);
+      const ovosVinc=(parseFloat(vin.quantidade)||0)*(emp.unidade==='caixa'?360:emp.unidade==='pente'?30:1);
+      linhas.push({emp,vin,venda:v,valor:meu,ovos:ovosVinc*k,itens:al.itens.map(i=>({...i,custo:i.custo*k,qtd:i.qtd*k})),estimado:al.estimado});
+      total+=meu;ovosEmb+=ovosVinc*k;
+    });
+  });
+  linhas.sort((a,b)=>parseDateBR(a.venda.data_venda)-parseDateBR(b.venda.data_venda));
+  return{total,linhas,ovosEmb};
+}
+function embalagemPorCategoria(linhas){
+  const cat={};
+  linhas.forEach(l=>l.itens.forEach(i=>{const c=i.categoria||'Outros';cat[c]=(cat[c]||0)+i.custo;}));
+  return cat;
+}
+function embalagemCardHtml(emb){
+  if(!emb.linhas.length)return '<div style="font-size:13px;color:var(--muted)">Nenhum empenho vinculado a vendas deste lote neste mês.</div>';
+  const cat=embalagemPorCategoria(emb.linhas);
+  const ordem=['Pente','Caixa','Fita','Separador'];
+  const chaves=ordem.concat(Object.keys(cat).filter(k=>!ordem.includes(k)));
+  const linha=(nome,val)=>'<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px"><span>'+nome+'</span><span style="font-family:var(--mono);font-weight:600">'+_embR(val)+'</span></div>';
+  let h=chaves.map(k=>linha(k,cat[k]||0)).join('');
+  // Detalhar: uma linha por venda (soma dos empenhos vinculados a ela neste lote/mês)
+  const porVenda={};
+  emb.linhas.forEach(l=>{
+    const k=String(l.venda.id);
+    const e=porVenda[k]||(porVenda[k]={venda:l.venda,valor:0,cat:{},estimado:false});
+    e.valor+=l.valor;e.estimado=e.estimado||l.estimado;
+    l.itens.forEach(i=>{const c=i.categoria||'Outros';e.cat[c]=(e.cat[c]||0)+i.custo;});
+  });
+  const vendas=Object.values(porVenda).sort((a,b)=>parseDateBR(a.venda.data_venda)-parseDateBR(b.venda.data_venda));
+  h+='<details style="margin-top:6px"><summary style="font-size:12px;cursor:pointer;color:var(--blue)">Detalhar</summary><div style="margin-top:4px">'
+    +vendas.map(e=>{
+      const comp=chaves.filter(k=>(e.cat[k]||0)>0.00001).map(k=>k+' '+_embR(e.cat[k])).join(' · ');
+      return '<div style="padding:5px 0;border-bottom:1px solid var(--border);font-size:13px"><div style="display:flex;justify-content:space-between;align-items:center">'
+        +'<div>Venda #'+(e.venda.numero_venda||e.venda.id)+' · '+(e.venda.cliente||'Cliente')+'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+_vendaDataFmt(e.venda)+'</div>'
+        +(comp?'<div style="font-size:10px;font-family:var(--mono);color:var(--muted)">'+comp+(e.estimado?' · ⚠ valor estimado':'')+'</div>':'')+'</div>'
+        +'<span style="font-family:var(--mono);font-weight:600">'+_embR(e.valor)+'</span></div></div>';
+    }).join('')+'</div></details>';
+  return h;
+}
+// Cartao "nao apropriado": empenhos em aberto e vendas sem procedencia completa (so informativo)
+function embalagemNaoApropriadaHtml(){
+  let aberto=0,semLote=0,qtdAbertos=0;
+  entrepostoEmpenhoC.forEach(emp=>{
+    const s=empSaldo(emp);
+    if(s>0.0001){qtdAbertos++;aberto+=empCusto(emp).total*(s/(parseFloat(emp.quantidade)||1));}
+    empVinculosEfetivos(emp).forEach(v=>{semLote+=_empAlocarVinculo(emp,v).semLote;});
+  });
+  if(aberto<=0.005&&semLote<=0.005)return '';
+  return '<div style="font-size:12px;font-family:var(--mono);color:var(--muted);background:var(--amber-pale);border-radius:10px;padding:10px;margin-bottom:10px">'
+    +'<strong style="color:var(--amber)">Embalagem ainda não apropriada a nenhum lote</strong> (todas as datas):<br>'
+    +(aberto>0.005?'• Empenhos em aberto sem venda ('+qtdAbertos+'): ≈ '+_embR(aberto)+'<br>':'')
+    +(semLote>0.005?'• Vendas vinculadas sem procedência completa: ≈ '+_embR(semLote)+'<br>':'')
+    +'Vincule os empenhos às vendas e complete a procedência (Editar venda) para o custo chegar ao lote.</div>';
+}
+
+// ── Fita: constante fixa (1 pedaço = 1/180 de rolo; 2 pedaços por caixa) ────────────
+// Rolo de fita é debitado em unidade (fração de rolo). Só empenhos de CAIXA baixam fita.
+const FITA_ROLO_POR_PEDACO=1/180;
+const FITA_PEDACOS_POR_CAIXA=2;
+function _fitaProduto(){
+  const l=produtosC.filter(p=>(p.tipo==='Insumo producao'||p.natureza==='Insumos producao')&&p.categoria==='Fita');
+  return l.length===1?l[0]:null;
+}
+function _fitaQtdParaCaixas(qtdCaixas){
+  return parseFloat(((parseFloat(qtdCaixas)||0)*FITA_PEDACOS_POR_CAIXA*FITA_ROLO_POR_PEDACO).toFixed(6));
+}
+
 function calcOvosEmpenhados(data){
-  const emps=entrepostoEmpenhoC.filter(e=>e.data===data);
+  // Estoque de ovos do GROTA: só conta empenhos do entreposto Grota (os da Matriz têm estoque próprio)
+  const emps=entrepostoEmpenhoC.filter(e=>e.data===data&&_entrepostoDoEmpenho(e)==='grota');
   return emps.reduce((a,e)=>a+Math.round((parseInt(e.ovos_equivalentes)||0)/30),0);
 }
 
@@ -9520,7 +10338,7 @@ function calcOvosDisponiveisEditar(data,empId){
   while(cur<=end){
     const ds=cur.toISOString().slice(0,10);
     const pentes=calcOvosDia(ds,loteAtivoPB);
-    const emps=entrepostoEmpenhoC.filter(e=>e.data===ds&&e.id!==empId);
+    const emps=entrepostoEmpenhoC.filter(e=>e.data===ds&&e.id!==empId&&_entrepostoDoEmpenho(e)==='grota');
     const empPentes=emps.reduce((a,e)=>a+Math.round((parseInt(e.ovos_equivalentes)||0)/30),0);
     estoque=Math.max(0,estoque+pentes-empPentes);
     cur.setDate(cur.getDate()+1);
@@ -9565,6 +10383,7 @@ function _renderInsumosSection(box,unidade,editEmp,entreposto){
     title.style.cssText='font-size:11px;font-family:var(--mono);color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.06em;margin:8px 0 4px';
     title.textContent='Insumos de embalagem';
     sec.insertBefore(title,sec.firstChild);
+    if(unidade==='caixa'){const pf=_fitaProduto();const nt=document.createElement('div');nt.style.cssText='font-size:11px;font-family:var(--mono);color:var(--muted)';nt.textContent=pf?('Fita (automática): '+FITA_PEDACOS_POR_CAIXA+' pedaços (2/180 de rolo) por caixa — '+pf.descricao):'Fita: nenhum produto de fita encontrado (ou há mais de um cadastrado) — não será baixada.';sec.appendChild(nt);}
     box.appendChild(sec);
   }
 }
@@ -9612,6 +10431,10 @@ async function _debitarInsumosEmpenho(unidade,quantidade,editEmp,entreposto,data
     if(penteId){const p=produtosC.find(x=>x.id===penteId);if(p){await supa.post('estoque_movimentos',{produto_id:penteId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qtdCaixas*14,unidade:p.unidade,entreposto,created_at:dataMovStr});afetados.push(penteId);}}
     if(sepId){const p=produtosC.find(x=>x.id===sepId);if(p){await supa.post('estoque_movimentos',{produto_id:sepId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qtdCaixas,unidade:p.unidade,entreposto,created_at:dataMovStr});afetados.push(sepId);}}
     if(caixaId){const p=produtosC.find(x=>x.id===caixaId);if(p){await supa.post('estoque_movimentos',{produto_id:caixaId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qtdCaixas,unidade:p.unidade,entreposto,created_at:dataMovStr});afetados.push(caixaId);}}
+    // Fita: baixa automática, 2 pedaços (2/180 de rolo) por caixa.
+    const _pf=_fitaProduto();
+    if(_pf){const qf=_fitaQtdParaCaixas(qtdCaixas);if(qf>0){await supa.post('estoque_movimentos',{produto_id:_pf.id,produto_nome:_pf.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qf,unidade:_pf.unidade,entreposto,created_at:dataMovStr});afetados.push(_pf.id);}}
+    else if(!window._avisouFitaProd){window._avisouFitaProd=true;toast('Fita não baixada: cadastre exatamente UM produto de fita (categoria Fita, Insumo produção).',true);}
     await recalcularEstoqueEPeps(afetados);
     return {ins_pente_id:penteId||null,ins_separador_id:sepId||null,ins_caixa_id:caixaId||null};
   }
@@ -9702,6 +10525,7 @@ function abrirModalEmpenho(data,estoqueOvos,editEmp){
     }
     if(isEdit){
       // Estornar insumos antigos antes de debitar novos
+      if(q<empQtdVinculada(editEmp)-0.0001){toast('Este empenho já tem '+_embN(empQtdVinculada(editEmp))+' vinculado(s) a vendas. Desvincule antes de reduzir a quantidade.',true);return;}
       await _estornarInsumosEmpenho(editEmp,'grota');
       const ins=await _debitarInsumosEmpenho(unidNome,q,editEmp,'grota',data,editEmp.id);
       entrepostoEmpenhoC=entrepostoEmpenhoC.map(e=>e.id===editEmp.id?{...e,produto_id:parseInt(prodId),produto_nome:prodNome,quantidade:q,unidade:unidNome,ovos_equivalentes:eq,obs:obsInp.value,...ins}:e);
@@ -9731,14 +10555,82 @@ function abrirModalEmpenho(data,estoqueOvos,editEmp){
   _renderInsumosSection(box,unidSel.value.split('|')[0],editEmp,'grota');
 }
 
-async function deletarEmpenho(id,data){
-  if(!confirm('Remover empenho? Os insumos de embalagem serão devolvidos ao estoque.'))return;
-  const emp=entrepostoEmpenhoC.find(e=>e.id===id);
-  if(emp)await _estornarInsumosEmpenho(emp,'grota');
-  await supa.del('entreposto_empenho?id=eq.'+id);
-  entrepostoEmpenhoC=entrepostoEmpenhoC.filter(e=>e.id!==id);
-  toast('Empenho removido. Estoque devolvido.');renderProducao();
+// ── EXCLUSÃO SEGURA (modal com contagem regressiva) ───────────────────────────
+// Modal com os dados do item e botão "Excluir" que só libera após uma contagem regressiva.
+// Evita exclusão por toque acidental e duplo clique. Usado por empenho e ração.
+const EMPENHO_EXCLUIR_ESPERA_S=4;
+function _confirmarExclusaoSegura(o){
+  return new Promise(resolve=>{
+    const esc=t=>String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+    const overlay=document.createElement('div');
+    overlay.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:400;display:flex;align-items:center;justify-content:center;padding:16px';
+    const box=document.createElement('div');
+    box.style.cssText='background:var(--card);border-radius:16px;padding:20px;width:100%;max-width:420px;box-shadow:var(--shadow);max-height:90vh;overflow-y:auto';
+    box.innerHTML='<h3 style="margin-bottom:6px;color:var(--red)">'+esc(o.titulo||'Excluir?')+'</h3>'
+      +'<div style="font-size:13px;font-weight:600">'+esc(o.nome)+'</div>'
+      +'<div style="font-size:12px;font-family:var(--mono);color:var(--muted);margin:2px 0 10px">'+esc(o.detalhe)+'</div>'
+      +(o.nota?'<div style="font-size:12px;margin-bottom:8px">'+esc(o.nota)+'</div>':'')
+      +(o.aviso?'<div style="font-size:12px;background:var(--amber-pale);color:var(--amber);border-radius:8px;padding:8px 10px;margin-bottom:8px">⚠ '+esc(o.aviso)+'</div>':'')
+      +'<div style="font-size:12px;font-weight:600;color:var(--red);margin-bottom:12px">Esta ação não pode ser desfeita.</div>';
+    const row=document.createElement('div');row.style.cssText='display:flex;gap:8px';
+    const cancel=document.createElement('button');cancel.className='modal-btn modal-btn-cancel';cancel.textContent='Cancelar';
+    const ok=document.createElement('button');ok.className='modal-btn modal-btn-danger';ok.disabled=true;ok.style.opacity='.55';
+    let resto=EMPENHO_EXCLUIR_ESPERA_S;
+    const rotulo=()=>{ok.textContent=resto>0?'Excluir ('+resto+'s)':'Excluir';};
+    rotulo();
+    const timer=setInterval(()=>{resto--;rotulo();if(resto<=0){clearInterval(timer);ok.disabled=false;ok.style.opacity='1';}},1000);
+    const fechar=v=>{clearInterval(timer);if(overlay.parentNode)overlay.parentNode.removeChild(overlay);resolve(v);};
+    cancel.onclick=()=>fechar(false);
+    ok.onclick=()=>{if(ok.disabled)return;ok.disabled=true;fechar(true);};
+    overlay.onclick=e=>{if(e.target===overlay)fechar(false);};
+    row.appendChild(cancel);row.appendChild(ok);box.appendChild(row);overlay.appendChild(box);document.body.appendChild(overlay);
+  });
 }
+// DELETE que confirma de verdade: pede ao banco as linhas apagadas (Prefer: return=representation).
+// null = falha de rede/erro; [] = o banco aceitou mas NÃO apagou nada (ex.: política RLS sem DELETE); [..] = apagou.
+function _delConfirmado(path){return supa.query('DELETE',path,null,{'Prefer':'return=representation'});}
+
+function _confirmarExclusaoEmpenho(emp){
+  const vinc=empVinculosEfetivos(emp);
+  const ent=_entrepostoDoEmpenho(emp)==='matriz'?'Granja (Matriz)':'Grota';
+  return _confirmarExclusaoSegura({
+    titulo:'Excluir empenho?',
+    nome:(emp.produto_nome||'').replace(/\s*\(.*?\)/g,'').trim(),
+    detalhe:fmtD(emp.data)+' · '+emp.quantidade+' '+emp.unidade+' · '+(parseInt(emp.ovos_equivalentes)||0).toLocaleString('pt-BR')+' ovos · '+ent,
+    nota:emp.unidade==='caixa'?'Serão devolvidos ao estoque: caixas, pentes, separadores e a fita deste empenho.':'Será devolvido ao estoque o pente deste empenho.',
+    aviso:vinc.length?'Este empenho está vinculado a venda(s). Excluir remove o vínculo e o custo de embalagem sai do lote.':''
+  });
+}
+
+async function _excluirEmpenhoSeguro(id,entrepostoTela){
+  if(window._excluindoEmpenho)return;           // trava contra duplo clique / dois modais
+  const emp=entrepostoEmpenhoC.find(e=>_eqId(e.id,id));
+  if(!emp){toast('Empenho não encontrado. Atualize a tela.',true);return;}
+  window._excluindoEmpenho=true;
+  try{
+    if(!(await _confirmarExclusaoEmpenho(emp)))return;
+    const ent=_entrepostoDoEmpenho(emp);       // usa o entreposto REAL do empenho, não o da tela
+    // 1) exclui o empenho primeiro: se o banco falhar, NADA foi alterado
+    const rd=await _delConfirmado('entreposto_empenho?id=eq.'+emp.id);
+    if(rd===null){toast('Falha ao excluir o empenho no banco. Nada foi alterado — tente novamente.',true);return;}
+    if(!rd.length){toast('O banco não excluiu este empenho (permissão/regra do banco). Nada foi alterado.',true);return;}
+    const vincs=empVinculosEfetivos(emp).length;
+    entrepostoEmpenhoC=entrepostoEmpenhoC.filter(e=>!_eqId(e.id,emp.id));
+    // 2) vínculos com vendas
+    if(vincs){
+      await supa.del('empenho_vinculos?empenho_id=eq.'+emp.id);
+      empenhoVinculosC=empenhoVinculosC.filter(v=>!_eqId(v.empenho_id,emp.id));
+    }
+    // 3) estorno dos insumos (marca os movimentos como cancelados e recalcula estoque/PEPS)
+    await _estornarInsumosEmpenho(emp,ent);
+    toast('Empenho removido. Estoque devolvido.');
+    renderProducao();
+    const empSec=document.getElementById('v-empenho-section');
+    if(empSec&&empSec.style.display!=='none')renderVendaEmpenhos();
+  }finally{window._excluindoEmpenho=false;}
+}
+async function deletarEmpenho(id,data){return _excluirEmpenhoSeguro(id,'grota');}
+
 
 // ── SEMANAL ───────────────────────────────────────────────────────────────────
 function renderEntSemanal(el){
@@ -10006,21 +10898,27 @@ function renderMatDiario(el){
     const isPast=dateStr<=today&&dateStr>=MATRIZ_START;const isFuture=dateStr>today;
     const isBeforeStart=dateStr<MATRIZ_START;
     const hasRacao=MATRIZ_GALPOES.some(g=>racaoCache.some(r=>r.galpao_destino_id===g&&r.data_fabricacao===dateStr));
+    const hasEmpenho=entrepostoEmpenhoC.some(e=>e.data===dateStr&&_entrepostoDoEmpenho(e)==='matriz');
     const cell=document.createElement('div');
     cell.style.cssText='padding:4px 2px;border-radius:6px;font-size:12px;font-family:var(--mono);text-align:center;position:relative;'
       +(isSelected?'background:var(--green);color:#fff;font-weight:700;cursor:pointer;'
         :isPast?'cursor:pointer;color:var(--text);'+(isToday?'border:1.5px solid var(--green);':'')
         :'color:var(--border);cursor:default;');
     cell.textContent=d;
-    if(hasRacao&&!isSelected&&!isFuture&&!isBeforeStart){
-      const dot=document.createElement('div');dot.style.cssText='position:absolute;bottom:1px;left:50%;transform:translateX(-50%);width:4px;height:4px;border-radius:50%;background:#F97316';cell.appendChild(dot);
+    if((hasRacao||hasEmpenho)&&!isSelected&&!isFuture&&!isBeforeStart){
+      const dotsRow=document.createElement('div');
+      dotsRow.style.cssText='position:absolute;bottom:1px;left:50%;transform:translateX(-50%);display:flex;gap:2px';
+      if(hasRacao){const dr=document.createElement('div');dr.style.cssText='width:4px;height:4px;border-radius:50%;background:#F97316';dotsRow.appendChild(dr);}
+      if(hasEmpenho){const de=document.createElement('div');de.style.cssText='width:4px;height:4px;border-radius:50%;background:var(--blue)';dotsRow.appendChild(de);}
+      cell.appendChild(dotsRow);
     }
     if(!isFuture&&!isBeforeStart){cell.onclick=()=>{window._matDiarioData=dateStr;window._matCalAno=parseInt(dateStr.slice(0,4));window._matCalMes=parseInt(dateStr.slice(5,7));renderMatDiario(el);};}
     calGrid.appendChild(cell);
   }
   calWrap.appendChild(calGrid);
   const legend=document.createElement('div');legend.style.cssText='display:flex;gap:12px;margin-top:8px;font-size:10px;font-family:var(--mono);color:var(--muted)';
-  legend.innerHTML='<span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#F97316;margin-right:3px;vertical-align:middle"></span>Ração</span>';
+  legend.innerHTML='<span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#F97316;margin-right:3px;vertical-align:middle"></span>Ração</span>'
+    +'<span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--blue);margin-right:3px;vertical-align:middle"></span>Empenho</span>';
   calWrap.appendChild(legend);el.appendChild(calWrap);
 
   // Nav arrows
@@ -10129,8 +11027,9 @@ function renderMatDiario(el){
       const nomeLimpo=(emp.produto_nome||'').replace(/\s*\(.*?\)/g,'').trim();
       row.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-weight:500;font-size:13px">'+nomeLimpo+'</div>'
-        +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+emp.quantidade+' '+emp.unidade+' ('+emp.ovos_equivalentes.toLocaleString('pt-BR')+' ovos)'+(emp.obs?' · '+emp.obs:'')+'</div></div>'
+        +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+emp.quantidade+' '+emp.unidade+' ('+emp.ovos_equivalentes.toLocaleString('pt-BR')+' ovos)'+(emp.obs?' · '+emp.obs:'')+'</div><div style="margin-top:3px">'+empenhoBadgeHtml(emp)+'</div></div>'
         +'<div style="display:flex;gap:6px">'
+        +'<button onclick="abrirModalVincularEmpenho(\''+emp.id+'\')" style="font-size:10px;background:var(--amber-pale);color:var(--amber);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">vínculo</button>'
         +'<button id="mat-edit-emp-'+emp.id+'" style="font-size:10px;background:var(--blue-pale);color:var(--blue);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">editar</button>'
         +'<button id="mat-del-emp-'+emp.id+'" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button>'
         +'</div></div>';
@@ -10139,6 +11038,7 @@ function renderMatDiario(el){
       row.querySelector('#mat-edit-emp-'+emp.id).onclick=()=>abrirModalEmpenhoMatriz(emp.data,estoqueOvos,emp);
     });
   }
+  renderEmpenhosAbertos(el,'matriz');
 }
 
 // ── Modal empenho Matriz ───────────────────────────────────────────────────────
@@ -10183,6 +11083,7 @@ function abrirModalEmpenhoMatriz(data,estoqueOvos,editEmp){
       if(erroEst){alert('Sua solicitação não pode ser atendida. Não há estoque suficiente do produto: '+erroEst);return;}
     }
     if(isEdit){
+      if(q<empQtdVinculada(editEmp)-0.0001){toast('Este empenho já tem '+_embN(empQtdVinculada(editEmp))+' vinculado(s) a vendas. Desvincule antes de reduzir a quantidade.',true);return;}
       await _estornarInsumosEmpenho(editEmp,'matriz');
       const ins=await _debitarInsumosEmpenho(unidNome,q,editEmp,'matriz',data,editEmp.id);
       await supa.patch('entreposto_empenho?id=eq.'+editEmp.id,{produto_id:parseInt(prodId),produto_nome:prodNome,quantidade:q,unidade:unidNome,ovos_equivalentes:eq,obs:obsInp.value,...ins});
@@ -10205,14 +11106,7 @@ function abrirModalEmpenhoMatriz(data,estoqueOvos,editEmp){
   _renderInsumosSection(box,unidSel.value.split('|')[0],editEmp,'matriz');
 }
 
-async function deletarEmpenhoMatriz(id,data){
-  if(!confirm('Remover empenho? Os insumos de embalagem serão devolvidos ao estoque.'))return;
-  const emp=entrepostoEmpenhoC.find(e=>e.id===id);
-  if(emp)await _estornarInsumosEmpenho(emp,'matriz');
-  await supa.del('entreposto_empenho?id=eq.'+id);
-  entrepostoEmpenhoC=entrepostoEmpenhoC.filter(e=>e.id!==id);
-  toast('Empenho removido. Estoque devolvido.');renderProducao();
-}
+async function deletarEmpenhoMatriz(id,data){return _excluirEmpenhoSeguro(id,'matriz');}
 
 // ── SEMANAL Matriz ────────────────────────────────────────────────────────────
 function renderMatSemanal(el){
