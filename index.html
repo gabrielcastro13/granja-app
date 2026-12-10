@@ -1194,6 +1194,7 @@ async function loadAll(){
   if(saidasAbate_db)saidasAbateC=saidasAbate_db;
   if(mudas_db!==null)mudasC=mudas_db;
   if(vinc_db!==null)empenhoVinculosC=vinc_db;
+  carregarFolha();   // folha de pagamento (tabelas novas; se não existirem, só desliga a tela nova)
   if(perms){perms.forEach(p=>{if(!nivelPermissoes[p.nivel])nivelPermissoes[p.nivel]={};nivelPermissoes[p.nivel][p.aba]=p.permitido;});}
   setSS('online');
   buildTabsForUser();
@@ -3156,14 +3157,37 @@ function _racaoAgregarMovs(movs){
 async function _racaoMovsAtivos(rid){
   return supa.get('estoque_movimentos?origem=eq.fabricacao_racao&origem_id=eq.'+rid+'&cancelado=eq.false&tipo_movimento=eq.saida&order=id.asc');
 }
+// Custo médio = custo do próximo lote disponível (ou preço de referência). Grava SÓ os produtos cujo custo mudou,
+// todos em paralelo (antes: um PATCH por produto, em fila, mesmo sem mudança).
 async function _atualizarCustoMedioProdutos(pids){
+  const mudar=[];
   for(const pid of new Set(pids)){
     const prod=produtosC.find(p=>p.id===pid);if(!prod)continue;
     const nextLote=comprasC.filter(x=>x.produto_id===pid&&parseFloat(x.quantidade_restante||0)>0).sort((a,b)=>new Date(a.data_transacao)-new Date(b.data_transacao))[0];
     const novoCusto=nextLote?parseFloat(nextLote.custo_unitario):(parseFloat(prod.preco_referencia)||parseFloat(prod.custo_medio||0));
-    await supa.patch('produtos?id=eq.'+pid,{custo_medio:parseFloat(novoCusto.toFixed(4))});
-    produtosC=produtosC.map(p=>p.id===pid?{...p,custo_medio:novoCusto}:p);
+    const novo4=parseFloat((parseFloat(novoCusto)||0).toFixed(4));
+    if(prod.custo_medio!=null&&Math.abs((parseFloat(prod.custo_medio)||0)-novo4)<0.00005)continue; // já está igual: não grava
+    mudar.push({pid,novo4,novoCusto});
   }
+  await Promise.all(mudar.map(async m=>{
+    const r=await supa.patch('produtos?id=eq.'+m.pid,{custo_medio:m.novo4});
+    if(r!==null)produtosC=produtosC.map(p=>p.id===m.pid?{...p,custo_medio:m.novoCusto}:p);
+  }));
+}
+// Grava as saídas de estoque de uma fabricação em UM único POST em lote (atômico: grava tudo ou nada).
+// itens: [{produto_id,nome,unidade,q}] → retorna a lista de ids criados, ou null se falhar (nada foi gravado).
+async function _racaoGravarSaidas(itens,fabId,createdAt){
+  if(!itens.length)return[];
+  const rows=itens.map(i=>{const o={produto_id:i.produto_id,produto_nome:i.nome,tipo_movimento:'saida',origem:'fabricacao_racao',origem_id:fabId,quantidade:i.q,unidade:i.unidade||'kg'};if(createdAt)o.created_at=createdAt;return o;});
+  const res=await supa.post('estoque_movimentos',rows);
+  if(!res||res.length!==rows.length)return null;
+  return res.map(x=>x.id);
+}
+// Desfaz o registro de uma fabricação cujas saídas de estoque não puderam ser gravadas (nada fica pela metade).
+async function _racaoDesfazerCriacao(fabId){
+  if(!fabId)return;
+  await supa.del('fabricacao_racao?id=eq.'+fabId);
+  racaoCache=racaoCache.filter(x=>!_fkEq(x.id,fabId));
 }
 
 // Itens de uma ração PADRÃO após a edição. Parte dos itens REAIS da ração (suas movimentações), não da fórmula de hoje:
@@ -3273,10 +3297,10 @@ async function _racaoEditarPorDiferenca(r,o){
     }catch(e){console.error('Falha ao desfazer edição da ração',e);}
   };
   try{
-    for(const c of criar){
-      const res=await supa.post('estoque_movimentos',{produto_id:c.pid,produto_nome:c.nome,tipo_movimento:'saida',origem:'fabricacao_racao',origem_id:rid,quantidade:c.q,unidade:c.un,created_at:dataMov});
-      if(!res||!res[0])throw new Error('falha ao criar movimentação de '+c.nome);
-      inseridos.push(res[0].id);afetados.add(c.pid);
+    if(criar.length){
+      const idsNovos=await _racaoGravarSaidas(criar.map(c=>({produto_id:c.pid,nome:c.nome,unidade:c.un,q:c.q})),rid,dataMov);
+      if(idsNovos===null)throw new Error('falha ao criar as movimentações');
+      idsNovos.forEach((id,k)=>{inseridos.push(id);afetados.add(criar[k].pid);});
     }
     if(cancelar.length){
       const r1=await supa.patch('estoque_movimentos?id=in.('+cancelar.join(',')+')',{cancelado:true});
@@ -3308,7 +3332,7 @@ async function _racaoEditarPorDiferenca(r,o){
 // fabricacao tem ingredientes personalizados (ajuste pontual, nao a formula padrao do tipo).
 async function _debitarItensRacaoPeps(itens,fabId,dataFabricacao,modo,valorManualTotal,fotoOut){
   let custoTotal=modo==='manual'?parseFloat(valorManualTotal||0):0;
-  const produtosAfetados=[];
+  const saidas=[];
   for(const item of itens){
     const prod=item.produto_id?produtosC.find(p=>p.id===item.produto_id):null;
     if(!prod)continue;
@@ -3316,17 +3340,14 @@ async function _debitarItensRacaoPeps(itens,fabId,dataFabricacao,modo,valorManua
     let custoProd=0;
     if(modo==='peps'||fotoOut){custoProd=_custoPepsRef(prod,qt);if(modo==='peps')custoTotal+=custoProd;}
     if(fotoOut)fotoOut.push(_fotoItem(prod.id,prod.descricao,prod.unidade||'kg',qt,custoProd));
-    await supa.post('estoque_movimentos',{produto_id:prod.id,produto_nome:prod.descricao,tipo_movimento:'saida',origem:'fabricacao_racao',origem_id:fabId,quantidade:qt,unidade:prod.unidade||'kg',created_at:dataFabricacao?dataFabricacao+'T12:00:00':undefined});
-    produtosAfetados.push(prod.id);
+    saidas.push({produto_id:prod.id,nome:prod.descricao,unidade:prod.unidade||'kg',q:qt});
   }
+  // Todas as saídas em um único POST (atômico). Se falhar, nada foi gravado: devolve null para o chamador desfazer.
+  const ids=await _racaoGravarSaidas(saidas,fabId,dataFabricacao?dataFabricacao+'T12:00:00':undefined);
+  if(ids===null)return null;
+  const produtosAfetados=saidas.map(x=>x.produto_id);
   await recalcularEstoqueEPeps(produtosAfetados);
-  for(const pid of new Set(produtosAfetados)){
-    const prod=produtosC.find(p=>p.id===pid);if(!prod)continue;
-    const nextLote=comprasC.filter(x=>x.produto_id===pid&&parseFloat(x.quantidade_restante||0)>0).sort((a,b)=>new Date(a.data_transacao)-new Date(b.data_transacao))[0];
-    const novoCusto=nextLote?parseFloat(nextLote.custo_unitario):(parseFloat(prod.preco_referencia)||parseFloat(prod.custo_medio||0));
-    await supa.patch('produtos?id=eq.'+pid,{custo_medio:parseFloat(novoCusto.toFixed(4))});
-    produtosC=produtosC.map(p=>p.id===pid?{...p,custo_medio:novoCusto}:p);
-  }
+  await _atualizarCustoMedioProdutos(produtosAfetados);
   return custoTotal;
 }
 // ── RACAO PERSONALIZADA (Outro) ───────────────────────────────────────────────
@@ -3473,27 +3494,27 @@ async function salvarRacaoOutro(btn){
       custoTotal=parseFloat(document.getElementById('outro-valor-total')?.value||0);
     }
     const produtosAfetadosOutro=[];
-    const fotoOutro=[];
+    const fotoOutro=[];const saidasOutro=[];
     for(const item of _outroItens){
       const prod=produtosC.find(p=>p.id===item.produto_id);if(!prod)continue;
       const qt=item.quantidade;
       let custoProd=_custoPepsRef(prod,qt);
       if(modo==='peps')custoTotal+=custoProd;
       fotoOutro.push(_fotoItem(prod.id,prod.descricao,prod.unidade||'kg',qt,custoProd));
-      await supa.post('estoque_movimentos',{produto_id:prod.id,produto_nome:prod.descricao,tipo_movimento:'saida',origem:'fabricacao_racao',origem_id:fabId,quantidade:qt,unidade:prod.unidade,created_at:data+'T12:00:00'});
+      saidasOutro.push({produto_id:prod.id,nome:prod.descricao,unidade:prod.unidade,q:qt});
       produtosAfetadosOutro.push(prod.id);
     }
-    await recalcularEstoqueEPeps(produtosAfetadosOutro);
-    for(const pid of new Set(produtosAfetadosOutro)){
-      const prod=produtosC.find(p=>p.id===pid);if(!prod)continue;
-      const nextLote=comprasC.filter(x=>x.produto_id===pid&&parseFloat(x.quantidade_restante||0)>0).sort((a,b)=>new Date(a.data_transacao)-new Date(b.data_transacao))[0];
-      const novoCusto=nextLote?parseFloat(nextLote.custo_unitario):(parseFloat(prod.preco_referencia)||parseFloat(prod.custo_medio||0));
-      await supa.patch('produtos?id=eq.'+pid,{custo_medio:parseFloat(novoCusto.toFixed(4))});
-      produtosC=produtosC.map(p=>p.id===pid?{...p,custo_medio:novoCusto}:p);
+    if(await _racaoGravarSaidas(saidasOutro,fabId,data+'T12:00:00')===null){
+      await _racaoDesfazerCriacao(fabId);
+      toast('Não foi possível registrar as saídas de estoque. A fabricação NÃO foi salva — tente novamente.',true);
+      reEnable();return;
     }
-    // Atualizar valor_mistura
-    if(fabId)await supa.patch('fabricacao_racao?id=eq.'+fabId,{valor_mistura:parseFloat(custoTotal.toFixed(2))});
-    const fotoOkOutro=fabId?await _racaoSalvarFoto(fabId,_fotoMontar(fotoOutro,modo)):true;
+    // recálculo de estoque/PEPS/custo médio, valor da mistura e foto dos itens: independentes → em paralelo
+    const [,,fotoOkOutro]=await Promise.all([
+      (async()=>{await recalcularEstoqueEPeps(produtosAfetadosOutro);await _atualizarCustoMedioProdutos(produtosAfetadosOutro);})(),
+      fabId?supa.patch('fabricacao_racao?id=eq.'+fabId,{valor_mistura:parseFloat(custoTotal.toFixed(2))}):null,
+      fabId?_racaoSalvarFoto(fabId,_fotoMontar(fotoOutro,modo)):true
+    ]);
     if(racaoCache[0]&&racaoCache[0].id===fabId)racaoCache[0]={...racaoCache[0],valor_mistura:parseFloat(custoTotal.toFixed(2))};
     toast('Fabricação personalizada registrada! Custo: R$ '+custoTotal.toFixed(2)+(fotoOkOutro?'':'  ·  ATENÇÃO: a foto dos valores dos itens não foi gravada (rode o SQL do passo 1)'),!fotoOkOutro);
     refreshProducaoIfActive();
@@ -3643,10 +3664,11 @@ function atualizaPreviewEstoque(){
 // Recalcula produtos.estoque_atual (ou estoque_grota/estoque_matriz) de um produto,
 // somando do zero TODAS as movimentacoes nao-canceladas daquele produto, em vez de
 // aplicar mais um delta isolado em cima do valor atual.
-async function recalcularEstoqueProduto(produtoId){
+// movsPre (opcional): movimentos já buscados {tipo_movimento,quantidade,created_at,entreposto} — evita uma 2ª consulta ao banco.
+async function recalcularEstoqueProduto(produtoId,movsPre){
   const p=produtosC.find(x=>x.id===produtoId);if(!p)return null;
   const isInsProd=p.tipo==='Insumo producao'||p.natureza==='Insumos producao';
-  const movs=await supa.getAll('estoque_movimentos?produto_id=eq.'+produtoId+'&cancelado=eq.false&select=tipo_movimento,quantidade,entreposto');
+  const movs=movsPre||await supa.getAll('estoque_movimentos?produto_id=eq.'+produtoId+'&cancelado=eq.false&select=tipo_movimento,quantidade,entreposto');
   if(movs===null){toast('Não foi possível recalcular o estoque (falha de conexão). Tente novamente.',true);return null;}
   if(isInsProd){
     let saldoGrota=0,saldoMatriz=0;
@@ -3679,19 +3701,21 @@ async function recalcularEstoqueProduto(produtoId){
 // produto via recalcularEstoqueProduto, que esse sim pode ficar negativo.
 // Para Insumo producao (que tem estoque por entreposto), o PEPS e calculado separado
 // por entreposto (grota e matriz nao compartilham lote).
-async function recalcularPepsProduto(produtoId){
+async function recalcularPepsProduto(produtoId,movsPre){
   const p=produtosC.find(x=>x.id===produtoId);if(!p)return null;
   const isInsProd=p.tipo==='Insumo producao'||p.natureza==='Insumos producao';
-  const compras=await supa.getAll('compras?produto_id=eq.'+produtoId+'&select=id,quantidade,data_transacao,entreposto');
+  const [compras,saidas]=await Promise.all([
+    supa.getAll('compras?produto_id=eq.'+produtoId+'&select=id,quantidade,quantidade_restante,data_transacao,entreposto'),
+    movsPre?Promise.resolve(movsPre.filter(m=>m.tipo_movimento==='saida')):supa.getAll('estoque_movimentos?produto_id=eq.'+produtoId+'&tipo_movimento=eq.saida&cancelado=eq.false&select=quantidade,created_at,entreposto')
+  ]);
   if(compras===null){toast('Não foi possível recalcular o PEPS (falha de conexão). Tente novamente.',true);return null;}
-  const saidas=await supa.getAll('estoque_movimentos?produto_id=eq.'+produtoId+'&tipo_movimento=eq.saida&cancelado=eq.false&select=quantidade,created_at,entreposto');
   if(saidas===null){toast('Não foi possível recalcular o PEPS (falha de conexão). Tente novamente.',true);return null;}
   const grupos=isInsProd?['grota','matriz']:[null];
   const lotesTodos=[];
   for(const ent of grupos){
     const comprasGrupo=ent?compras.filter(c=>(c.entreposto||'grota')===ent):compras;
     const saidasGrupo=ent?saidas.filter(s=>(s.entreposto||'grota')===ent):saidas;
-    const lotes=comprasGrupo.map(c=>({id:c.id,restante:parseFloat(c.quantidade||0),ts:new Date(c.data_transacao+'T00:00:00').getTime()}));
+    const lotes=comprasGrupo.map(c=>({id:c.id,anterior:c.quantidade_restante,restante:parseFloat(c.quantidade||0),ts:new Date(c.data_transacao+'T00:00:00').getTime()}));
     const eventos=[
       ...lotes.map(l=>({tipo:'lote',ts:l.ts,lote:l})),
       ...saidasGrupo.map(s=>({tipo:'saida',ts:new Date(s.created_at).getTime(),qtd:parseFloat(s.quantidade||0)}))
@@ -3712,10 +3736,13 @@ async function recalcularPepsProduto(produtoId){
     });
     lotesTodos.push(...lotes);
   }
-  for(const lote of lotesTodos){
-    await supa.patch('compras?id=eq.'+lote.id,{quantidade_restante:lote.restante});
-    comprasC=comprasC.map(x=>x.id===lote.id?{...x,quantidade_restante:lote.restante}:x);
+  // Grava SÓ os lotes cujo saldo mudou (antes eram regravados todos, um por um), em blocos paralelos de 6.
+  const mudou=lotesTodos.filter(l=>l.anterior==null||Math.abs(parseFloat(l.anterior)-l.restante)>0.000001);
+  for(let k=0;k<mudou.length;k+=6){
+    await Promise.all(mudou.slice(k,k+6).map(lote=>supa.patch('compras?id=eq.'+lote.id,{quantidade_restante:lote.restante})));
   }
+  const novoRest=new Map(lotesTodos.map(l=>[l.id,l.restante]));
+  comprasC=comprasC.map(x=>novoRest.has(x.id)?{...x,quantidade_restante:novoRest.get(x.id)}:x);
   return lotesTodos;
 }
 
@@ -3723,10 +3750,13 @@ async function recalcularPepsProduto(produtoId){
 // que mexe em mais de um produto — racao, empenho de insumos etc).
 async function recalcularEstoqueEPeps(produtoIds){
   _insMovs=null;_empCusto=null; // custo de embalagem depende dos movimentos/compras: recalcula sob demanda
-  for(const pid of new Set(produtoIds)){
-    await recalcularPepsProduto(pid);
-    await recalcularEstoqueProduto(pid);
-  }
+  // Produtos em paralelo; PEPS (compras) e saldo (produtos) de um mesmo produto também são independentes.
+  // Os movimentos do produto são buscados UMA vez e servem ao PEPS e ao saldo (antes: duas consultas idênticas por produto).
+  await Promise.all([...new Set(produtoIds)].map(async pid=>{
+    const movs=await supa.getAll('estoque_movimentos?produto_id=eq.'+pid+'&cancelado=eq.false&select=tipo_movimento,quantidade,created_at,entreposto');
+    if(movs===null){toast('Não foi possível recalcular o estoque (falha de conexão). Tente novamente.',true);return;}
+    await Promise.all([recalcularPepsProduto(pid,movs),recalcularEstoqueProduto(pid,movs)]);
+  }));
 }
 
 // Estorna (cancela) tudo que foi debitado para uma fabricacao de racao. Em vez de apagar
@@ -3734,11 +3764,13 @@ async function recalcularEstoqueEPeps(produtoIds){
 // de 3kg no TM 700, uma movimentacao de racao apagada sem deixar rastro), marca as
 // movimentacoes como canceladas (somem do calculo, mas continuam na tela de histórico pra
 // auditoria) e recalcula estoque+PEPS dos produtos afetados a partir do historico real.
+// Um único PATCH cancela e já devolve as linhas afetadas (antes: GET + PATCH). Retorna false se o banco falhar.
 async function _estornarRacaoEstoque(fabId){
-  const movs=await supa.get('estoque_movimentos?origem=eq.fabricacao_racao&origem_id=eq.'+fabId+'&cancelado=eq.false');
-  if(!movs||!movs.length)return;
-  await supa.patch('estoque_movimentos?origem=eq.fabricacao_racao&origem_id=eq.'+fabId,{cancelado:true});
+  const movs=await supa.query('PATCH','estoque_movimentos?origem=eq.fabricacao_racao&origem_id=eq.'+fabId+'&cancelado=eq.false',{cancelado:true},{'Prefer':'return=representation'});
+  if(movs===null)return false;
+  if(!movs.length)return true;
   await recalcularEstoqueEPeps(movs.map(m=>m.produto_id));
+  return true;
 }
 
 // Debita do estoque os ingredientes da formula (PEPS), igual ao fluxo de criacao.
@@ -3750,7 +3782,7 @@ async function _debitarRacaoEstoque(fabId,tipo,misturas,comCorante,dataFabricaca
   const formula=getFormulaTipo(tipo);
   let custoTotalFab=0;
   const createdAtMov=dataFabricacao?dataFabricacao+'T12:00:00':undefined;
-  const produtosAfetados=[];
+  const produtosAfetados=[];const saidasLote=[];
   for(const[nome,q]of Object.entries(formula)){
     if(nome==='Corante'&&!comCorante)continue;if(q===0)continue;
     const qt=q*misturas;
@@ -3774,18 +3806,12 @@ async function _debitarRacaoEstoque(fabId,tipo,misturas,comCorante,dataFabricaca
       custoIngrediente+=qtRestante*precoRef;
     }
     custoTotalFab+=custoIngrediente;
-    await supa.post('estoque_movimentos',{produto_id:prod.id,produto_nome:prod.descricao,tipo_movimento:'saida',origem:'fabricacao_racao',origem_id:fabId,quantidade:qt,unidade:'kg',created_at:createdAtMov});
+    saidasLote.push({produto_id:prod.id,nome:prod.descricao,unidade:'kg',q:qt});
     produtosAfetados.push(prod.id);
   }
+  await _racaoGravarSaidas(saidasLote,fabId,createdAtMov);
   await recalcularEstoqueEPeps(produtosAfetados);
-  // Custo medio = custo do proximo lote disponivel apos o recalculo (ou preco de referencia, sem lote)
-  for(const pid of new Set(produtosAfetados)){
-    const prod=produtosC.find(p=>p.id===pid);if(!prod)continue;
-    const nextLote=comprasC.filter(x=>x.produto_id===pid&&parseFloat(x.quantidade_restante||0)>0).sort((a,b)=>new Date(a.data_transacao)-new Date(b.data_transacao))[0];
-    const novoCusto=nextLote?parseFloat(nextLote.custo_unitario):(parseFloat(prod.preco_referencia)||parseFloat(prod.custo_medio||0));
-    await supa.patch('produtos?id=eq.'+pid,{custo_medio:parseFloat(novoCusto.toFixed(4))});
-    produtosC=produtosC.map(p=>p.id===pid?{...p,custo_medio:novoCusto}:p);
-  }
+  await _atualizarCustoMedioProdutos(produtosAfetados);
   return custoTotalFab;
 }
 
@@ -3836,9 +3862,13 @@ async function salvarRacao(btn){
     if(resPers&&resPers[0])racaoCache.unshift(resPers[0]);
     const fotoPers=[];
     const custoTotalPers=await _debitarItensRacaoPeps(itensTotaisPers,fabIdPers,data,valorModoPers,valorManualPers,fotoPers);
+    if(custoTotalPers===null){await _racaoDesfazerCriacao(fabIdPers);toast('Não foi possível registrar as saídas de estoque. A fabricação NÃO foi salva — tente novamente.',true);reEnable();return;}
     const custoPorMisturaPers=misturasPers>0?parseFloat((custoTotalPers/misturasPers).toFixed(2)):parseFloat(custoTotalPers.toFixed(2));
-    if(fabIdPers)await supa.patch('fabricacao_racao?id=eq.'+fabIdPers,{valor_mistura:custoPorMisturaPers});
-    const fotoOkPers=fabIdPers?await _racaoSalvarFoto(fabIdPers,_fotoMontar(fotoPers,valorModoPers)):true;
+    // valor da mistura e foto dos itens: dois PATCH independentes, em paralelo
+    const [,fotoOkPers]=await Promise.all([
+      fabIdPers?supa.patch('fabricacao_racao?id=eq.'+fabIdPers,{valor_mistura:custoPorMisturaPers}):null,
+      fabIdPers?_racaoSalvarFoto(fabIdPers,_fotoMontar(fotoPers,valorModoPers)):true
+    ]);
     if(resPers&&resPers[0])racaoCache[0]={...racaoCache[0],valor_mistura:custoPorMisturaPers};
     toast('Fabricação personalizada registrada! Custo: R$ '+custoPorMisturaPers.toFixed(2)+(misturasPers>1?'/mistura':'')+(fotoOkPers?'':'  ·  ATENÇÃO: a foto dos valores dos itens não foi gravada (rode o SQL do passo 1)'),!fotoOkPers);
     refreshProducaoIfActive();
@@ -3960,7 +3990,7 @@ async function salvarRacao(btn){
   const formula=getFormulaTipo(tipo);
   let custoTotalFab=0;
   const produtosAfetados=[];
-  const fotoItens=[];
+  const fotoItens=[];const saidasPadrao=[];
   for(const[nome,q]of Object.entries(formula)){
     if(nome==='Corante'&&!comCorante)continue;if(q===0)continue;
     const qt=q*misturas;
@@ -3988,22 +4018,22 @@ async function salvarRacao(btn){
     }
     custoTotalFab+=custoIngrediente;
     fotoItens.push(_fotoItem(prod.id,prod.descricao,'kg',qt,custoIngrediente));
-    await supa.post('estoque_movimentos',{produto_id:prod.id,produto_nome:prod.descricao,tipo_movimento:'saida',origem:'fabricacao_racao',origem_id:fabId,quantidade:qt,unidade:'kg',created_at:data+'T12:00:00'});
+    saidasPadrao.push({produto_id:prod.id,nome:prod.descricao,unidade:'kg',q:qt});
     produtosAfetados.push(prod.id);
   }
-  // Recalcula estoque e PEPS a partir do ledger (fonte unica de verdade)
-  await recalcularEstoqueEPeps(produtosAfetados);
-  for(const pid of new Set(produtosAfetados)){
-    const prod=produtosC.find(p=>p.id===pid);if(!prod)continue;
-    const nextLote=comprasC.filter(x=>x.produto_id===pid&&parseFloat(x.quantidade_restante||0)>0).sort((a,b)=>new Date(a.data_transacao)-new Date(b.data_transacao))[0];
-    const novoCusto=nextLote?parseFloat(nextLote.custo_unitario):(parseFloat(prod.preco_referencia)||parseFloat(prod.custo_medio||0));
-    await supa.patch('produtos?id=eq.'+pid,{custo_medio:parseFloat(novoCusto.toFixed(4))});
-    produtosC=produtosC.map(p=>p.id===pid?{...p,custo_medio:novoCusto}:p);
+  // Todas as saídas em UM POST (atômico). Se falhar, a fabricação é desfeita: nada fica pela metade.
+  if(await _racaoGravarSaidas(saidasPadrao,fabId,data+'T12:00:00')===null){
+    await _racaoDesfazerCriacao(fabId);
+    toast('Não foi possível registrar as saídas de estoque. A fabricação NÃO foi salva — tente novamente.',true);
+    reEnable();return;
   }
-  // Update fabricacao with real PEPS cost
   const custoPorMistura=misturas>0?custoTotalFab/misturas:0;
-  if(fabId)await supa.patch('fabricacao_racao?id=eq.'+fabId,{valor_mistura:parseFloat(custoPorMistura.toFixed(2)),valor_modo:'peps'});
-  const fotoOk=fabId?await _racaoSalvarFoto(fabId,_fotoMontar(fotoItens,'peps')):true;
+  // Recalcular estoque/PEPS/custo médio, gravar o valor da mistura e a foto dos itens: independentes entre si → em paralelo
+  const [,,fotoOk]=await Promise.all([
+    (async()=>{await recalcularEstoqueEPeps(produtosAfetados);await _atualizarCustoMedioProdutos(produtosAfetados);})(),
+    fabId?supa.patch('fabricacao_racao?id=eq.'+fabId,{valor_mistura:parseFloat(custoPorMistura.toFixed(2)),valor_modo:'peps'}):null,
+    fabId?_racaoSalvarFoto(fabId,_fotoMontar(fotoItens,'peps')):true
+  ]);
   if(res&&res[0])racaoCache[0]={...racaoCache[0],valor_mistura:parseFloat(custoPorMistura.toFixed(2))};
   toast('Fabricação registrada! Custo PEPS: R$ '+custoPorMistura.toFixed(2)+'/mistura'+(fotoOk?'':'  ·  ATENÇÃO: a foto dos valores dos itens não foi gravada (rode o SQL do passo 1)'),!fotoOk);
   refreshProducaoIfActive();
@@ -4468,11 +4498,12 @@ async function deletarRacao(rid){
     if(rd===null){toast('Falha ao excluir a fabricação no banco. Nada foi alterado — tente novamente.',true);return;}
     if(!rd.length){toast('O banco NÃO excluiu esta fabricação (bloqueio de permissão/regra do banco). Nada foi alterado.',true);return;}
     racaoCache=racaoCache.filter(x=>!_eqId(x.id,r.id));
+    renderRacaoHist();   // a linha some da tela na hora; a devolução do estoque termina logo em seguida
+    toast('Fabricação excluída. Devolvendo o estoque…');
     // 2) devolve o estoque (cancela os movimentos e recalcula estoque/PEPS)
-    await _estornarRacaoEstoque(r.id);
-    toast('Fabricação excluída. Estoque devolvido.');
+    const okEstorno=await _estornarRacaoEstoque(r.id);
+    toast(okEstorno?'Fabricação excluída. Estoque devolvido.':'Fabricação excluída, mas NÃO foi possível devolver o estoque (falha de conexão). Avise-me para corrigirmos.',!okEstorno);
     refreshProducaoIfActive();
-    renderRacaoHist();
   }finally{window._excluindoRacao=false;}
 }
 
@@ -5877,6 +5908,73 @@ const UNIDADES_OVO=[
   {id:'pente',label:'Pente (30 ovos)',fator:30},
   {id:'caixa',label:'Caixa (360 ovos)',fator:360},
 ];
+// Arredonda para centavos (meio para cima; tolera erro de ponto flutuante: 39,375 -> 39,38). Usado nos valores e totais de venda.
+function _r2(v){const n=parseFloat(v)||0;return Math.sign(n)*Math.round(Math.abs(n)*100+1e-6)/100;}
+
+// ===== Sugestão de preço na venda (base: cotação do ovo Extra, caixa de 30 dúzias = 360 ovos, do ovoonline.com.br) =====
+// Regras por tipo de ovo (pelo nome do produto). fator = % da cotação da caixa do Extra. Ordem importa (o 1º que casar vale).
+// Para mudar a regra, altere só esta lista. Tipos que não estão aqui (A, Grande etc.) não recebem sugestão.
+const PRECO_REF_REGRAS=[
+  {re:/trincad/i,fator:0.5,rotulo:'Trincado'},
+  {re:/sujo/i,fator:0.5,rotulo:'Sujo'},
+  {re:/jumbo/i,fator:1,rotulo:'Jumbo'},
+  {re:/extra/i,fator:1,rotulo:'Extra'}
+];
+const PRECO_REF_OVOS_CAIXA=360;
+window._precosRef=window._precosRef||{mapa:{},carregadoEm:0,carregando:false};
+// Carrega as cotações (data -> valor da caixa do Extra) da tabela precos_referencia. Leitura silenciosa: sem tabela, sem sugestão.
+async function carregarPrecosRef(forcar){
+  const pr=window._precosRef;
+  if(pr.carregando)return;
+  if(!forcar&&Date.now()-pr.carregadoEm<5*60*1000)return;
+  pr.carregando=true;
+  try{
+    const r=await fetch(SUPA_URL+'/rest/v1/precos_referencia?select=data,valor&produto=eq.ovo_extra&order=data.desc&limit=800',{headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY}});
+    if(r.ok){const rows=await r.json();const m={};rows.forEach(x=>{m[String(x.data).slice(0,10)]=parseFloat(x.valor);});pr.mapa=m;pr.carregadoEm=Date.now();}
+  }catch(e){console.error('Cotações de referência:',e.message||e);}
+  pr.carregando=false;
+  atualizarSugestoesVenda();
+}
+// Valor sugerido para 1 unidade (fatorUnid = ovos por unidade: 1, 30 ou 360). Usa a ÚLTIMA cotação disponível até a data da venda (sem cotação até essa data, não sugere).
+function sugestaoPrecoVenda(nomeProduto,fatorUnid,dataIso){
+  const regra=PRECO_REF_REGRAS.find(r=>r.re.test(String(nomeProduto||'')));
+  if(!regra)return null;
+  const dia=String(dataIso||'').slice(0,10);
+  const mapa=window._precosRef.mapa;
+  let diaRef=null;
+  Object.keys(mapa).forEach(d=>{if((!dia||d<=dia)&&mapa[d]>0&&(diaRef===null||d>diaRef))diaRef=d;});
+  if(!diaRef)return null;
+  const ref=mapa[diaRef];
+  const valor=_r2(ref*regra.fator*(parseFloat(fatorUnid)||1)/PRECO_REF_OVOS_CAIXA);
+  return valor>0?{valor,ref,dia:diaRef,diaVenda:dia,rotulo:regra.rotulo,pct:Math.round(regra.fator*100)}:null;
+}
+function _sugFmtR(v){return 'R$ '+Number(v).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function _sugFmtDia(iso){const p=String(iso).split('-');return p.length===3?p[2]+'/'+p[1]+'/'+p[0]:iso;}
+// Desenha a dica dentro de um <div data-sug="nova|edit" data-nome data-fator data-input>, ao lado do campo de valor unitário
+function _sugRender(div){
+  const data=document.getElementById(div.dataset.sug==='edit'?'ev-data':'v-data')?.value;
+  const sug=sugestaoPrecoVenda(div.dataset.nome,div.dataset.fator,data);
+  if(!sug){div.innerHTML='';div.style.display='none';return;}
+  const inp=document.getElementById(div.dataset.input);
+  const atual=_r2(inp?.value||0);
+  div.style.display='block';
+  const defasada=sug.diaVenda&&sug.dia!==sug.diaVenda;
+  const base='Cotação do Extra em '+_sugFmtDia(sug.dia)+' ('+_sugFmtR(sug.ref)+'/caixa)'+(sug.pct!==100?' × '+sug.pct+'%':'')+' — '+sug.rotulo+(defasada?' · última cotação disponível até a data da venda':'');
+  const corData=defasada?'var(--amber,#B7791F)':'var(--muted)';
+  const linhaData='<div style="color:'+corData+';white-space:nowrap" title="'+base+'">ref. '+_sugFmtDia(sug.dia).slice(0,5)+(defasada?' (anterior)':'')+'</div>';
+  if(atual>0&&Math.abs(atual-sug.valor)<0.005){
+    div.innerHTML='<span style="color:var(--green);font-weight:600;white-space:nowrap" title="'+base+'">✓ Preço de referência</span>'+linhaData;
+  }else{
+    div.innerHTML='<button type="button" class="g-btn g-btn-edit" style="padding:2px 6px;font-size:11px;white-space:nowrap" data-usar="1" title="'+base+'">Sugerido: '+_sugFmtR(sug.valor)+'</button>'+linhaData;
+    div.querySelector('[data-usar]').onclick=()=>{
+      if(!inp)return;
+      inp.value=sug.valor.toFixed(2);
+      try{(div.dataset.sug==='edit')?calcEvTotal():calcItemVenda(parseInt(div.dataset.idx));}catch(e){}
+      _sugRender(div);
+    };
+  }
+}
+function atualizarSugestoesVenda(){document.querySelectorAll('[data-sug]').forEach(_sugRender);}
 // Merge with real products from DB
 function getProdutosOvos(){
   const fromDB=produtosC.filter(p=>p.natureza==='Produto final - Ovo'||p.codigo?.startsWith('4'));
@@ -6020,10 +6118,29 @@ function _acItensOrigem(tipo){
       data:String(d.data_transacao||(d.ano&&d.mes?d.ano+'-'+mm(d.mes)+'-01':'')).slice(0,10),titulo:nome,
       sub:(d.fornecedor_nome||'')+(d.produto_nome?(d.fornecedor_nome?' · ':'')+d.produto_nome:''),valor:parseFloat(d.valor)||0,ref:nome};
   });
-  if(tipo==='salario')return salariosC.map(s=>{
-    const nome='Salário – '+(s.usuario_nome||'')+' '+mm(s.mes)+'/'+s.ano;
-    return {origem:tipo,origem_id:s.id,lote_id:s.lote_id,ano:parseInt(s.ano)||0,mes:parseInt(s.mes)||0,data:s.ano&&s.mes?s.ano+'-'+mm(s.mes)+'-01':'',titulo:nome,sub:'Departamento Pessoal',valor:parseFloat(s.valor)||0,ref:nome};
-  });
+  if(tipo==='salario'){
+    // histórico antigo (linhas sem folha) + folhas: salário bruto (data = pagamento) e todos os créditos/débitos da folha (data = lançamento)
+    const out=salariosC.filter(s=>!s.folha_id).map(s=>{
+      const nome='Salário – '+(s.usuario_nome||'')+' '+mm(s.mes)+'/'+s.ano;
+      return {origem:tipo,origem_id:s.id,lote_id:s.lote_id,ano:parseInt(s.ano)||0,mes:parseInt(s.mes)||0,data:s.ano&&s.mes?s.ano+'-'+mm(s.mes)+'-01':'',titulo:nome,sub:'Departamento Pessoal',valor:parseFloat(s.valor)||0,ref:nome};
+    });
+    const dadosFolha=fo=>{
+      const f=funcionariosC.find(x=>_eqId(x.id,fo.funcionario_id));
+      const ano=parseInt(fo.ano),mes=parseInt(fo.mes),comp=mm(mes)+'/'+ano;
+      const dp=fo.data_pagamento?String(fo.data_pagamento).slice(0,10):'';
+      return {nm:f?f.nome_completo:'Funcionário',ano,mes,comp,dp,pag:dp?'pago em '+fmtD(dp):'pagamento pendente'};
+    };
+    folhasC.forEach(fo=>{
+      const x=dadosFolha(fo),nome='Salário bruto – '+x.nm+' '+x.comp;
+      out.push({origem:'folha_bruto',origem_id:fo.id,ano:x.ano,mes:x.mes,data:x.dp||(x.ano+'-'+mm(x.mes)+'-01'),titulo:nome,sub:'Folha · competência '+x.comp+' · '+x.pag,valor:_acR2(fo.salario_bruto),ref:nome});
+    });
+    folhaLancC.forEach(e=>{   // TODOS os créditos/débitos da folha (compondo o salário ou não): é o lastro de quem pagou por conta do funcionário
+      const fo=folhasC.find(z=>_eqId(z.id,e.folha_id));if(!fo)return;
+      const x=dadosFolha(fo),nome=(e.descricao||'Lançamento')+' – '+x.nm+' '+x.comp;
+      out.push({origem:'folha_extra',origem_id:e.id,ano:x.ano,mes:x.mes,data:String(e.data||'').slice(0,10)||(x.ano+'-'+mm(x.mes)+'-01'),titulo:nome,sub:(e.tipo==='credito'?'Crédito':'Débito')+' · competência '+x.comp,valor:_acR2(e.valor),ref:nome});
+    });
+    return out;
+  }
   return [];
 }
 const _acChave=(origem,id,lote)=>origem+':'+id+(origem==='venda_lote'?':'+lote:'');
@@ -6136,7 +6253,7 @@ function _acDetalhe(panel,a){
   const lancs=_acLancs(a.id,!!window._acMostrarCanc);
   const qi=fechado?acertoQuitInfo(a):null;
   const saldoRef=fechado?qi.saldo:t.saldo;
-  const mapaOrigem={};['venda_pagamento','venda_lote','abate','racao','compra','despesa','salario'].forEach(tp=>_acItensOrigem(tp).forEach(i=>{mapaOrigem[_acChave(tp,i.origem_id,i.origem_lote_id)]=i;}));
+  const mapaOrigem={};['venda_pagamento','venda_lote','abate','racao','compra','despesa','salario'].forEach(tp=>_acItensOrigem(tp).forEach(i=>{mapaOrigem[_acChave(i.origem||tp,i.origem_id,i.origem_lote_id)]=i;}));
   let h='<button type="button" class="g-btn" style="margin:0 0 10px;font-size:12px;padding:6px 12px" id="ac-voltar">← Acertos</button>';
   // cabeçalho + saldo
   h+='<div class="form-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><div style="font-weight:700;font-size:16px">Acerto '+a.numero+(a.titulo?' <span style="font-weight:400;color:var(--muted)">· '+_acEsc(a.titulo)+'</span>':'')+'</div><div>'
@@ -6283,6 +6400,7 @@ function _acBuscarSistema(a){
         +'<select class="field-input" id="ac-cc-m" style="flex:1 1 120px">'+(_mesesDoLote().map(x=>'<option value="'+x.ano+'-'+x.mes+'"'+(st.mes===x.ano+'-'+x.mes?' selected':'')+'>'+MESES[x.mes-1]+'/'+x.ano+'</option>').join('')||'<option value="">Sem meses</option>')+'</select></div>';})():'')
       +'<input class="field-input" id="ac-b-q" placeholder="Buscar por nome, cliente, fornecedor..." value="'+_acEsc(st.q)+'" style="margin-bottom:8px">'
       +(st.aba==='cc'?'':'<div style="display:flex;gap:8px;margin-bottom:8px"><input class="field-input" type="date" id="ac-b-de" value="'+st.de+'" title="De"><input class="field-input" type="date" id="ac-b-ate" value="'+st.ate+'" title="Até"></div>')
+      +(st.aba==='salario'?'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Da folha: o <b>salário bruto</b> de cada funcionário/mês (data do pagamento) e <b>todos os créditos e débitos</b> lançados na folha (data do lançamento). Salários antigos (antes da folha) aparecem como sempre.</div>':'')
       +(st.aba==='racao'?'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Custo de cada fabricação de ração (valor por mistura × nº de misturas), com o valor congelado na fabricação.</div>':'')
       +(st.aba==='compra'?'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Para o custo da ração (milho, soja etc.), use a aba <b>Ração</b>: as compras de insumos viram estoque e já entram no custo da ração. Lançar os dois contaria duas vezes.</div>':'')
       +'<div id="ac-b-res"></div><div id="ac-b-bar"></div><div style="margin-top:12px"><button type="button" class="modal-btn modal-btn-cancel" style="width:100%" id="ac-b-fechar">Fechar</button></div>';
@@ -6757,7 +6875,8 @@ function renderFormVenda(){
   const empListDiv=document.createElement('div');empListDiv.id='v-empenho-list';empSection.appendChild(empListDiv);
   // Update empenho list when date changes
   const vDataInput=document.getElementById('v-data');
-  if(vDataInput){vDataInput.addEventListener('change',()=>renderVendaEmpenhos());}
+  if(vDataInput){vDataInput.addEventListener('change',()=>{renderVendaEmpenhos();atualizarSugestoesVenda();});}
+  carregarPrecosRef();
   el.appendChild(empSection);
 
   // Toggle button for empenho section
@@ -6834,6 +6953,8 @@ function adicionarLinhaVenda(nomeProduto,produtoObj,unidadeObj,empenhoId){
   // Nome + unidade
   const tdNome=document.createElement('td');tdNome.style.cssText='font-size:12px;font-family:var(--mono);padding:6px 8px;border-bottom:1px solid var(--border);text-align:left';
   tdNome.innerHTML='<div>'+nomeProduto+'</div><div style="font-size:10px;color:var(--muted)">'+unidade.label+'</div>';
+  const sugDiv=document.createElement('div');sugDiv.style.cssText='font-size:10px;margin-top:3px;display:none;text-align:left';
+  sugDiv.dataset.sug='nova';sugDiv.dataset.nome=nomeProduto;sugDiv.dataset.fator=unidade.fator;sugDiv.dataset.input='vunit_'+i;sugDiv.dataset.idx=i;
   const makeNumTd=(id,placeholder)=>{const td=document.createElement('td');td.style.cssText='border-bottom:1px solid var(--border);padding:2px';const inp=document.createElement('input');inp.className='ficha-input';inp.type='number';inp.min='0';inp.step='0.01';inp.id=id;inp.placeholder=placeholder||'0';inp.oninput=()=>calcItemVenda(i);td.appendChild(inp);return td;};
   const tdFin=document.createElement('td');tdFin.id='vfin_'+i;tdFin.className='ficha-total-cell';tdFin.style.cssText='border-bottom:1px solid var(--border);padding:0 6px';tdFin.textContent='—';
   // Custo unit por ovo (calculated)
@@ -6842,15 +6963,18 @@ function adicionarLinhaVenda(nomeProduto,produtoObj,unidadeObj,empenhoId){
   const delBtn=document.createElement('button');delBtn.style.cssText='background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px;padding:0 4px';delBtn.textContent='×';
   delBtn.onclick=()=>{tr.remove();window._vendaRows.splice(i,1);calcTotalVenda();};
   tdDel.appendChild(delBtn);
-  tr.appendChild(tdNome);tr.appendChild(makeNumTd('vqtd_'+i,'Qtd'));tr.appendChild(makeNumTd('vunit_'+i,'R$/'+unidade.id));tr.appendChild(makeNumTd('vdesc_'+i,'Desc'));tr.appendChild(tdFin);tr.appendChild(tdOvoUnit);tr.appendChild(tdDel);
+  const tdUnit=makeNumTd('vunit_'+i,'R$/'+unidade.id);tdUnit.appendChild(sugDiv);tdUnit.style.minWidth='110px';
+  tr.appendChild(tdNome);tr.appendChild(makeNumTd('vqtd_'+i,'Qtd'));tr.appendChild(tdUnit);tr.appendChild(makeNumTd('vdesc_'+i,'Desc'));tr.appendChild(tdFin);tr.appendChild(tdOvoUnit);tr.appendChild(tdDel);
   tbody.appendChild(tr);
+  carregarPrecosRef();
+  _sugRender(sugDiv);
 }
 
 function calcItemVenda(i){
   const qtd=parseFloat(document.getElementById('vqtd_'+i)?.value||0);
   const unit=parseFloat(document.getElementById('vunit_'+i)?.value||0);
   const desc=parseFloat(document.getElementById('vdesc_'+i)?.value||0);
-  const fin=qtd*(unit-desc);
+  const fin=_r2(qtd*(unit-desc));
   const el=document.getElementById('vfin_'+i);
   if(el)el.textContent=fin>0?'R$ '+fin.toLocaleString('pt-BR',{minimumFractionDigits:2}):'—';
   // Show cost per ovo
@@ -6859,6 +6983,7 @@ function calcItemVenda(i){
   const ovoEl=document.getElementById('vovo_'+i);
   if(ovoEl&&unit>0)ovoEl.textContent='R$ '+(( unit-desc)/fator).toFixed(4)+'/ovo';
   else if(ovoEl)ovoEl.textContent='—';
+  const sugEl=document.querySelector('[data-sug="nova"][data-idx="'+i+'"]');if(sugEl)_sugRender(sugEl);
   calcTotalVenda();
 }
 function calcTotalVenda(){
@@ -6867,10 +6992,11 @@ function calcTotalVenda(){
     const qtd=parseFloat(document.getElementById('vqtd_'+i)?.value||0);
     const unit=parseFloat(document.getElementById('vunit_'+i)?.value||0);
     const desc=parseFloat(document.getElementById('vdesc_'+i)?.value||0);
-    subtotal+=qtd*(unit-desc);
+    subtotal+=_r2(qtd*(unit-desc));
   });
+  subtotal=_r2(subtotal);
   const descontoGlobal=parseFloat(document.getElementById('v-desconto-global')?.value||0);
-  const total=Math.max(0,subtotal-descontoGlobal);
+  const total=_r2(Math.max(0,subtotal-descontoGlobal));
   const subEl=document.getElementById('v-subtotal-display');
   if(subEl)subEl.textContent='R$ '+subtotal.toLocaleString('pt-BR',{minimumFractionDigits:2});
   const el=document.getElementById('v-total-display');
@@ -6997,12 +7123,13 @@ async function salvarVenda(){
     if(!qtd)return;
     const unit=parseFloat(document.getElementById('vunit_'+i)?.value||0);
     const desc=parseFloat(document.getElementById('vdesc_'+i)?.value||0);
-    const fin=qtd*(unit-desc);subtotalVenda+=fin;
+    const fin=_r2(qtd*(unit-desc));subtotalVenda+=fin;
     itens.push({produto:row.produto,quantidade:qtd,valor_unitario:unit,desconto_unitario:desc,valor_final:fin});
     itemIdxPorRow[i]=itens.length-1;
   });
   const descontoGlobal=parseFloat(document.getElementById('v-desconto-global')?.value||0);
-  const totalVenda=Math.max(0,subtotalVenda-descontoGlobal);
+  subtotalVenda=_r2(subtotalVenda);
+  const totalVenda=_r2(Math.max(0,subtotalVenda-descontoGlobal));
   if(!itens.length){toast('Adicione ao menos um produto',true);return;}
   let vid;
   {
@@ -7046,7 +7173,7 @@ async function salvarVenda(){
     const vDesc=parseFloat(document.getElementById('vdesc_'+parseInt(i))?.value||0);
     // Receita do lote já líquida do desconto global da nota (proporcional ao valor de cada item)
     const fatorGlobalV=subtotalVenda>0?totalVenda/subtotalVenda:1;
-    const valorTotal=qtdUnit*(vUnit-vDesc)*fatorGlobalV;
+    const valorTotal=_r2(qtdUnit*(vUnit-vDesc))*fatorGlobalV;
     const totalProcQtd=entries.reduce((a,x)=>a+parseFloat(x.qtd),0);
     // Find the venda_item for this row (match by produto name and order)
     const rowNome=row.produto||'';
@@ -7498,7 +7625,7 @@ function abrirVenda(vid){
   const pags=vendasPagamentosC.filter(p=>p.venda_id===vid);
   const stCfg={nao_pago:{bg:'var(--red-pale)',color:'var(--red)',label:'Não pago'},parcial:{bg:'var(--amber-pale)',color:'var(--amber)',label:'Parcialmente pago'},pago:{bg:'var(--green-pale)',color:'var(--green)',label:'Pago'}};
   const s=stCfg[v.status_pagamento]||stCfg.nao_pago;
-  const saldo=parseFloat(v.valor_total||0)-parseFloat(v.valor_pago||0);
+  const saldo=_r2(parseFloat(v.valor_total||0)-parseFloat(v.valor_pago||0));
   const el=document.getElementById('fpanel-vendas');
   el.innerHTML='';
 
@@ -7790,6 +7917,10 @@ function editarVenda(vid){
         +'<input type="number" min="0" step="0.01" value="'+parseFloat(item.desconto_unitario||0)+'" id="ev-desc-'+i+'" style="width:60px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:3px 6px;text-align:right" oninput="calcEvTotal()">'
         +'<span id="ev-fin-'+i+'" style="flex:1;font-family:var(--mono);font-weight:600;text-align:right;color:var(--green)">R$ '+parseFloat(item.valor_final||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span>';
       evItens.appendChild(row);
+      const sugBox=document.createElement('div');sugBox.dataset.sug='edit';sugBox.dataset.idx=i;
+      sugBox.dataset.nome=String(item.produto||'').replace(/\s*\(.*$/,'').trim();sugBox.dataset.fator=_fatorItemVenda(item.produto);sugBox.dataset.input='ev-unit-'+i;
+      sugBox.style.cssText='font-size:10px;margin:-2px 0 8px;display:none;text-align:right';
+      evItens.appendChild(sugBox);
     });
     // Header labels
     const hdr=document.createElement('div');
@@ -7798,6 +7929,8 @@ function editarVenda(vid){
     evItens.insertBefore(hdr,evItens.firstChild);
   }
   window._editVendaItensData=itens;
+  if(evData&&!evData.dataset.sugOk){evData.dataset.sugOk='1';evData.addEventListener('change',atualizarSugestoesVenda);}
+  carregarPrecosRef();atualizarSugestoesVenda();
   calcEvTotal();
 
   // Render procedencia — simples, igual ao registrar venda
@@ -7907,7 +8040,7 @@ function _evFatorGlobal(){
   const v=(vendasC||[]).find(x=>x.id===window._editVendaId)||{};
   const dg=parseFloat(v.desconto_global||0);if(!(dg>0))return 1;
   let sub=0;(window._editVendaItensData||[]).forEach((_,i)=>{
-    sub+=parseFloat(document.getElementById('ev-qtd-'+i)?.value||0)*(parseFloat(document.getElementById('ev-unit-'+i)?.value||0)-parseFloat(document.getElementById('ev-desc-'+i)?.value||0));
+    sub+=_r2(parseFloat(document.getElementById('ev-qtd-'+i)?.value||0)*(parseFloat(document.getElementById('ev-unit-'+i)?.value||0)-parseFloat(document.getElementById('ev-desc-'+i)?.value||0)));
   });
   return sub>0?Math.max(0,sub-dg)/sub:1;
 }
@@ -7933,13 +8066,14 @@ function calcEvTotal(){
     const qtd=parseFloat(document.getElementById('ev-qtd-'+i)?.value||0);
     const unit=parseFloat(document.getElementById('ev-unit-'+i)?.value||0);
     const desc=parseFloat(document.getElementById('ev-desc-'+i)?.value||0);
-    const fin=qtd*(unit-desc);total+=fin;
+    const fin=_r2(qtd*(unit-desc));total+=fin;
     const el=document.getElementById('ev-fin-'+i);
     if(el)el.textContent='R$ '+fin.toLocaleString('pt-BR',{minimumFractionDigits:2});
   });
   const el=document.getElementById('ev-total');
   const dgEv=parseFloat(((vendasC||[]).find(x=>x.id===window._editVendaId)||{}).desconto_global||0);
-  if(el)el.textContent='Total: R$ '+Math.max(0,total-dgEv).toLocaleString('pt-BR',{minimumFractionDigits:2})+(dgEv>0?' (desc. global −R$ '+dgEv.toLocaleString('pt-BR',{minimumFractionDigits:2})+')':'');
+  atualizarSugestoesVenda();
+  if(el)el.textContent='Total: R$ '+_r2(Math.max(0,total-dgEv)).toLocaleString('pt-BR',{minimumFractionDigits:2})+(dgEv>0?' (desc. global −R$ '+dgEv.toLocaleString('pt-BR',{minimumFractionDigits:2})+')':'');
   _evProcAtualizarValores();
 }
 
@@ -7959,14 +8093,14 @@ async function salvarEdicaoVenda(){
     const qtd=parseFloat(document.getElementById('ev-qtd-'+i)?.value||0);
     const unit=parseFloat(document.getElementById('ev-unit-'+i)?.value||0);
     const desc=parseFloat(document.getElementById('ev-desc-'+i)?.value||0);
-    const fin=qtd*(unit-desc);total+=fin;
+    const fin=_r2(qtd*(unit-desc));total+=fin;
     return{...item,quantidade:qtd,valor_unitario:unit,desconto_unitario:desc,valor_final:fin};
   });
   // Desconto global da venda (campo fixo em vendas.desconto_global): o total gravado e a receita por lote
   // precisam refletir esse desconto, senão o Centro de Custo fica maior que a nota.
   const vAtual=vendasC.find(x=>x.id===vid)||{};
   const descGlobal=parseFloat(vAtual.desconto_global||0);
-  const totalLiquido=Math.max(0,total-descGlobal);
+  const totalLiquido=_r2(Math.max(0,total-descGlobal));
   const fatorGlobal=total>0?totalLiquido/total:1;
   // Procedência: a quantidade por lote é AJUSTE MANUAL. Se a quantidade do item mudou, não reescala nada:
   // bloqueia se a procedência passou da quantidade e avisa se deixou de cobrir o item todo.
@@ -8063,7 +8197,7 @@ async function registrarPagamento(vid,totalVenda,valorJaPago){
   const obs=document.getElementById('pag-obs')?.value;
   if((!valor&&!desconto)||!data){toast('Informe valor/desconto e data',true);return;}
   const efetivo=valor+desconto;
-  const saldoAtual=parseFloat(totalVenda||0)-parseFloat(valorJaPago||0);
+  const saldoAtual=_r2(parseFloat(totalVenda||0)-parseFloat(valorJaPago||0));
   if(efetivo>saldoAtual+0.01){toast('Valor excede o saldo devedor (R$ '+saldoAtual.toFixed(2)+')',true);return;}
   const res=await supa.post('venda_pagamentos',{venda_id:vid,valor,desconto:desconto||0,data_pagamento:data,obs:obs||null});
   if(res===null)return;
@@ -9030,6 +9164,63 @@ function renderCCGalpoes(panel){
 // (lote encerrado não gera mais meses novos). Se existir lançamento do lote em mês posterior
 // ao encerramento (venda/despesa tardia), esse mês entra para o valor não ficar escondido.
 // Lote ativo: vai até o mês atual.
+// ── PREVISÃO DE SALÁRIO ────────────────────────────────────────────────────────────────
+// O salário de um mês costuma ser lançado só no mês seguinte. Enquanto o salário REAL do mês ATUAL de um
+// funcionário não foi lançado, usa-se como previsão o último salário dele nesse lote (até SAL_PREV_MESES_ATRAS
+// meses antes). Vale só para o mês corrente; nunca é gravada no banco; some quando o real é lançado.
+const SAL_PREV_MESES_ATRAS=3;
+function _salChave(s){const fid=_funcIdDeSalario(s);return fid?('f'+fid):('n'+_nrm(s.usuario_nome||s.descricao||''));}
+function salariosPrevisaoLote(loteId,ano,mes){
+  const hoje=new Date();
+  if(ano!==hoje.getFullYear()||mes!==hoje.getMonth()+1)return [];
+  const lote=lotesC.find(l=>l.id===loteId);
+  if(lote&&lote.status!=='ativo'&&lote.data_encerramento){const e=parseDateBR(lote.data_encerramento);if(e<new Date(ano,mes-1,1))return [];}
+  const idxAtual=ano*12+(mes-1);
+  const reais=new Set();
+  salariosC.forEach(s=>{if(parseInt(s.ano)===ano&&parseInt(s.mes)===mes)reais.add(_salChave(s));});
+  const porFunc={};
+  salariosC.forEach(s=>{
+    if(s.lote_id!==loteId)return;
+    const idx=parseInt(s.ano)*12+(parseInt(s.mes)-1);
+    if(!(idx<idxAtual)||idxAtual-idx>SAL_PREV_MESES_ATRAS)return;
+    const k=_salChave(s);if(reais.has(k))return;
+    let v=parseFloat(s.valor)||0;if(!(v>0))return;
+    if(s.folha_id){   // vindo de folha: a previsão repete o BRUTO (sem créditos/débitos pontuais do mês-base)
+      const fo=folhasC.find(x=>String(x.id)===String(s.folha_id));
+      const totF=salariosC.filter(r=>String(r.folha_id)===String(s.folha_id)).reduce((a,r)=>a+(parseFloat(r.valor)||0),0);
+      if(fo&&totF>0)v=v*(parseFloat(fo.salario_bruto)||0)/totF;
+    }
+    const f=porFunc[k]||(porFunc[k]={idx:-1,valor:0,nome:'',a:0,m:0});
+    if(idx>f.idx){f.idx=idx;f.valor=0;f.nome=s.usuario_nome||s.descricao||'Salário';f.a=parseInt(s.ano);f.m=parseInt(s.mes);}
+    if(idx===f.idx)f.valor+=v;
+  });
+  return Object.values(porFunc).map(f=>({id:null,previsao:true,lote_id:loteId,ano,mes,usuario_nome:f.nome,valor:_r2(f.valor),baseAno:f.a,baseMes:f.m}));
+}
+// Salários reais do lote no mês + previsão (quando for o mês atual)
+function salariosDoLoteMes(loteId,ano,mes){
+  return salariosC.filter(s=>s.lote_id===loteId&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes).concat(salariosPrevisaoLote(loteId,ano,mes));
+}
+// Salário por ovo "fixo" para o custo do ovo/caixa do mês corrente (quando há previsão): usa o último mês anterior
+// (até SAL_PREV_MESES_ATRAS) com salário REAL e ovos produzidos no lote = salário real ÷ ovos desse mês.
+// Evita que, no começo do mês (poucos ovos produzidos), o salário cheio dividido por poucos ovos infle o custo da caixa.
+function salarioPorOvoRef(gid,loteId,ano,mes){
+  for(let k=1;k<=SAL_PREV_MESES_ATRAS;k++){
+    let m=mes-k,a=ano;while(m<1){m+=12;a--;}
+    const sal=salariosC.filter(x=>x.lote_id===loteId&&parseInt(x.ano)===a&&parseInt(x.mes)===m).reduce((t,x)=>t+(parseFloat(x.valor)||0),0);
+    if(!(sal>0))continue;
+    const ovos=histCache.filter(r=>{
+      if(r.galpao_id!==gid)return false;
+      if(r.lote_id!=null&&loteId!=null&&r.lote_id!==loteId)return false;
+      const pt=(r.data_registro||'').split('/');
+      return pt.length===3&&parseInt(pt[2])===a&&parseInt(pt[1])===m;
+    }).reduce((t,r)=>t+(parseFloat(r.total_ovos)||0),0);
+    if(ovos>0)return {porOvo:sal/ovos,ano:a,mes:m,sal,ovos};
+  }
+  return null;
+}
+function _salPrevTotal(lista){return lista.filter(s=>s.previsao).reduce((a,s)=>a+(parseFloat(s.valor)||0),0);}
+function _salPrevBase(s){return s.baseMes?MESES_CC[s.baseMes-1].slice(0,3).toLowerCase()+'/'+s.baseAno:'';}
+
 function _ccMesesDoLote(lote,loteId){
   const hoje=new Date();
   const ini=lote&&lote.data_chegada?parseDateBR(lote.data_chegada):hoje;
@@ -9103,7 +9294,7 @@ function abrirResumoLote(gid,loteId,panel){
     const racaoTotal=racaoMes.reduce((a,r)=>a+(parseFloat(r.valor_mistura||0)*parseFloat(r.num_misturas||1)),0);
     const despMes=despesasC.filter(d=>d.lote_id===loteId&&parseInt(d.ano)===ano&&parseInt(d.mes)===mes&&d.categoria!=='Salario');
     const despTotal=despMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0);
-    const salMes=salariosC.filter(s=>s.lote_id===loteId&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
+    const salMes=salariosDoLoteMes(loteId,ano,mes);
     const salTotal=salMes.reduce((a,s)=>a+(parseFloat(s.valor)||0),0);
     const embMes=embalagemLoteMes(loteId,ano,mes);
     const custoMes=racaoTotal+despTotal+salTotal+embMes.total;
@@ -9160,7 +9351,7 @@ function abrirResumoLote(gid,loteId,panel){
         detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">'+(dep.descricao||'Despesa')+'</span><span style="font-family:var(--mono)">'+fmtR(dep.valor)+'</span></div>';
       });
       salMes.forEach(sal=>{
-        detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">'+(sal.descricao||sal.usuario_nome||'Salário')+'</span><span style="font-family:var(--mono)">'+fmtR(sal.valor)+'</span></div>';
+        detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">'+(sal.descricao||sal.usuario_nome||'Salário')+(sal.previsao?' <em style="color:var(--amber,#B7791F)">(previsão · base '+_salPrevBase(sal)+')</em>':'')+'</span><span style="font-family:var(--mono)">'+fmtR(sal.valor)+'</span></div>';
       });
       if(embMes.total>0)detail.innerHTML+='<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">Embalagem via empenho ('+embMes.linhas.length+' venda(s))</span><span style="font-family:var(--mono)">'+fmtR(embMes.total)+'</span></div>';
     } else {
@@ -9244,7 +9435,7 @@ function abrirCCLote(gid,loteId,panelArg){
     const racaoTotal=racaoMes.reduce((a,r)=>a+(parseFloat(r.valor_mistura||0)*parseFloat(r.num_misturas||1)),0);
     const despMes=despesasC.filter(d=>d.lote_id===loteId&&parseInt(d.ano)===ano&&parseInt(d.mes)===mes&&d.categoria!=='Salario');
     const despTotal=despMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0);
-    const salMes=salariosC.filter(s=>s.lote_id===loteId&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
+    const salMes=salariosDoLoteMes(loteId,ano,mes);
     const salTotal=salMes.reduce((a,s)=>a+(parseFloat(s.valor)||0),0);
     const resultado=receitaMes-(racaoTotal+despTotal+salTotal+embalagemLoteMes(loteId,ano,mes).total);
     const isNeg=resultado<0;
@@ -9408,11 +9599,13 @@ function abrirCCMes(gid,loteId,ano,mes){
   panel.appendChild(ccCard('Custo — Despesas','var(--amber)',despHtml,despTotal,'Total despesas'));
 
   // ── SALÁRIOS ──────────────────────────────────────
-  const salMes=salariosC.filter(s=>s.lote_id===loteId&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
+  const salMes=salariosDoLoteMes(loteId,ano,mes);
+  const salPrevMes=_salPrevTotal(salMes);
   const salDespMes=salMes; // salarios filter by lote
   const salTotal=salDespMes.length>0?salDespMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0):0;
   const salHtmlData=salDespMes.length>0?salDespMes:salMes;
-  const salHtml=(salHtmlData.length?salHtmlData.map(s=>'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span>'+(s.usuario_nome||s.descricao||'')+'</span><div style="display:flex;align-items:center;gap:6px"><span style="font-family:var(--mono);font-weight:600;color:var(--red)">R$ '+parseFloat(s.valor||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span><button onclick="deletarSalario('+s.id+')" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button></div></div>').join(''):'<div style="font-size:13px;color:var(--muted)">Nenhum salário lançado. Lance em Dep. Pessoal → Salários.</div>');
+  const salHtml=(salHtmlData.length?salHtmlData.map(s=>'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span>'+(s.usuario_nome||s.descricao||'')+(s.previsao?' <span style="font-size:10px;font-family:var(--mono);background:var(--amber-pale,#FFF4D6);color:var(--amber,#B7791F);border-radius:4px;padding:1px 6px;margin-left:4px">previsão · base '+_salPrevBase(s)+'</span>':'')+'</span><div style="display:flex;align-items:center;gap:6px"><span style="font-family:var(--mono);font-weight:600;color:'+(s.previsao?'var(--amber,#B7791F)':'var(--red)')+'">'+(s.previsao?'≈ ':'')+'R$ '+parseFloat(s.valor||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span>'+(s.previsao?'':(s.folha_id?'<span title="Vem da folha: edite em Dep. Pessoal > Salários" style="font-size:10px;font-family:var(--mono);color:var(--muted)">folha</span>':'<button onclick="deletarSalario('+s.id+')" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button>'))+'</div></div>').join(''):'<div style="font-size:13px;color:var(--muted)">Nenhum salário lançado. Lance em Dep. Pessoal → Salários.</div>')
+    +(salPrevMes>0?'<div style="font-size:11px;color:var(--amber,#B7791F);margin-top:8px">Inclui previsão de R$ '+salPrevMes.toLocaleString('pt-BR',{minimumFractionDigits:2})+' (último salário lançado de cada funcionário). Entra no custo do ovo e no resultado do mês, e é substituída pelo valor real quando você lançar em Dep. Pessoal → Salários.</div>':'');
   panel.appendChild(ccCard('Custo — Salários','var(--red)',salHtml,salTotal,'Total salários'));
 
   // ── EMBALAGEM (insumos via empenho, apropriados pelo mês da venda e pela procedência) ──
@@ -9507,8 +9700,11 @@ function abrirCCMes(gid,loteId,ano,mes){
     const despDiretasTotal=despDiretasMes.reduce((a,d)=>a+(parseFloat(d.valor)||0),0);
     // Embalagem: custo REAL por caixa embalada (insumos ÷ caixas efetivamente empenhadas e apropriadas ao lote)
     const embPorCaixa=embMes.ovosEmb>0?embMes.total/(embMes.ovosEmb/360):0;
+    // Salário no custo do ovo/caixa: com previsão no mês, usa o valor por ovo do mês anterior (fixo), não o salário cheio ÷ ovos parciais do mês
+    const salRef=salPrevMes>0?salarioPorOvoRef(gid,loteId,ano,mes):null;
+    const salPorOvo=salRef?salRef.porOvo:(totalOvosMes>0?salTotal/totalOvosMes:0);
     const custoOvo=totalOvosMes>0&&consumoTotalMes>0
-      ?(despDiretasTotal+racaoTotal+salTotal)/totalOvosMes+embPorCaixa/360
+      ?(despDiretasTotal+racaoTotal)/totalOvosMes+salPorOvo+embPorCaixa/360
       :null;
     const custoCaixa=custoOvo!=null?custoOvo*360:null;
 
@@ -9531,7 +9727,7 @@ function abrirCCMes(gid,loteId,ano,mes){
     let fatiasHtml='';
     if(totalOvosMes>0){
       const porCx=v=>v/totalOvosMes*360;
-      const comp=[['Ração',porCx(racaoTotal),'#2F6DB5'],['Salários',porCx(salTotal),'#D1495B'],['Despesas diretas',porCx(despDiretasTotal),'#E9A23B'],['Embalagem',embPorCaixa,'#2D6A4F']].filter(c=>c[1]>0.000001);
+      const comp=[['Ração',porCx(racaoTotal),'#2F6DB5'],['Salários'+(salRef?' (fixo de '+MESES_CC[salRef.mes-1].slice(0,3).toLowerCase()+'/'+salRef.ano+')':(salPrevMes>0?' (inclui previsão)':'')),salPorOvo*360,'#D1495B'],['Despesas diretas',porCx(despDiretasTotal),'#E9A23B'],['Embalagem',embPorCaixa,'#2D6A4F']].filter(c=>c[1]>0.000001);
       const totComp=comp.reduce((a,c)=>a+c[1],0);
       if(totComp>0){
         let ang=-Math.PI/2;const R=70,C=80;
@@ -9586,7 +9782,7 @@ function abrirCCMes(gid,loteId,ano,mes){
         +'<div style="display:flex;justify-content:space-between;padding:6px 0">'
         +'<span style="font-size:13px;color:var(--muted)">Custo de uma caixa (360 ovos)</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+fmtR(custoCaixa)+'</span></div>'
-        +'<div style="font-size:10px;font-family:var(--mono);color:var(--muted);margin-top:4px">Base: despesas diretas + ração + salários (por ovo produzido) + embalagem (custo real por caixa embalada). Média: '+Math.round(mediaGalinhas).toLocaleString('pt-BR')+' galinhas · R$ '+fmt(custoMedioKg)+'/kg ração</div>'
+        +'<div style="font-size:10px;font-family:var(--mono);color:var(--muted);margin-top:4px">Base: despesas diretas + ração + salários (por ovo produzido'+(salRef?'; salário fixo por ovo de '+MESES_CC[salRef.mes-1].slice(0,3).toLowerCase()+'/'+salRef.ano+' — R$ '+salRef.porOvo.toLocaleString('pt-BR',{minimumFractionDigits:4,maximumFractionDigits:4})+'/ovo, para o começo do mês não inflar a caixa':'')+') + embalagem (custo real por caixa embalada). Média: '+Math.round(mediaGalinhas).toLocaleString('pt-BR')+' galinhas · R$ '+fmt(custoMedioKg)+'/kg ração</div>'
         +'</div>'
         :'<div style="font-size:13px;color:var(--muted)">Não há dados suficientes para mostrar métricas para este mês.</div>'
       );
@@ -9605,7 +9801,8 @@ function abrirCCMes(gid,loteId,ano,mes){
     +'<div style="display:flex;gap:20px;margin-top:10px;font-size:12px;font-family:var(--mono)">'
     +'<span>Receita: <strong>R$ '+receitaTotal.toLocaleString('pt-BR',{minimumFractionDigits:2})+'</strong></span>'
     +'<span>Custos: <strong>R$ '+custosTotal.toLocaleString('pt-BR',{minimumFractionDigits:2})+'</strong></span>'
-    +'</div>';
+    +'</div>'
+    +(salPrevMes>0?'<div style="font-size:11px;color:var(--amber,#B7791F);margin-top:6px">Custos incluem previsão de salários: R$ '+salPrevMes.toLocaleString('pt-BR',{minimumFractionDigits:2})+'</div>':'');
   panel.appendChild(resCard);
 }
 
@@ -9945,6 +10142,10 @@ function _resColetar(loteIds,mesesSet){
     sal.push({lote:s.lote_id,cod:cod(s.lote_id),data:new Date(parseInt(s.ano),parseInt(s.mes)-1,1),ano:parseInt(s.ano),mes:parseInt(s.mes),nome:s.usuario_nome||s.descricao||'',valor});
     por[s.lote_id].sal+=valor;
   });
+  // previsão de salário (só mês atual, por lote; mesmas regras do Centro de Custo)
+  {const hj=new Date(),aA=hj.getFullYear(),mA=hj.getMonth()+1;
+   if(ok(aA,mA))loteSet.forEach(lid=>{salariosPrevisaoLote(lid,aA,mA).forEach(s=>{const valor=parseFloat(s.valor)||0;
+     sal.push({lote:lid,cod:cod(lid),data:new Date(aA,mA-1,1),ano:aA,mes:mA,nome:(s.usuario_nome||'')+' (previsão)',valor,previsao:true});por[lid].sal+=valor;});});}
   sal.sort(porData);
 
   // Custo — embalagem (mesmo cálculo de embalagemLoteMes, mas varrendo os empenhos uma única vez)
@@ -11153,11 +11354,11 @@ function makeFuncCard(f){
   const isAtivo=f.status!=='desligado';
   const card=document.createElement('div');card.className='history-item';card.style.cssText='margin-bottom:8px;cursor:pointer';
   card.innerHTML='<div class="history-header">'
-    +'<div class="history-galpao">'+f.nome_completo+'</div>'
+    +'<div class="history-galpao">'+_acEsc(f.nome_completo)+'</div>'
     +'<span style="font-size:11px;padding:2px 8px;border-radius:10px;background:'+(isAtivo?'var(--green-pale)':'var(--border)')+';color:'+(isAtivo?'var(--green)':'var(--muted)')+'">'+( isAtivo?'Ativo':'Desligado')+'</span>'
     +'</div>'
     +'<div class="history-tags">'
-    +'<span class="tag" style="background:var(--bg)">Desde '+fmtD(f.data_inicio)+'</span>'
+    +(f.cargo?'<span class="tag" style="background:var(--bg)">'+_acEsc(f.cargo)+'</span>':'')+'<span class="tag" style="background:var(--bg)">Desde '+fmtD(f.data_inicio)+'</span>'
     +(f.salario_bruto?'<span class="tag tag-racao">R$ '+parseFloat(f.salario_bruto).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span>':'')
     +(f.data_nascimento?'<span class="tag" style="background:var(--bg);color:var(--muted)">Nasc. '+fmtD(f.data_nascimento)+'</span>':'')
     +'</div>';
@@ -11181,6 +11382,11 @@ function abrirDetalheFuncionario(fid){
     ['Data de início',fmtD(f.data_inicio)],
     ['Data de nascimento',fmtD(f.data_nascimento)],
     ['Salário bruto',f.salario_bruto?'R$ '+parseFloat(f.salario_bruto).toLocaleString('pt-BR',{minimumFractionDigits:2}):'-'],
+    ['Cargo / função',f.cargo||''],
+    ['Tipo de vínculo',f.tipo_vinculo||''],
+    ['Dia combinado de pagamento',f.dia_pagamento?('dia '+f.dia_pagamento):''],
+    ['CPF',f.cpf||''],['RG',f.rg||''],['Telefone',f.telefone||''],['Endereço',f.endereco||''],['Contato de emergência',f.contato_emergencia||''],
+    ['Forma de pagamento',f.forma_pagamento||''],['PIX / banco',f.chave_pix||''],
     ['Data desligamento',f.data_desligamento?fmtD(f.data_desligamento):'-'],
     ['Observações',f.obs||'-'],
   ];
@@ -11188,9 +11394,10 @@ function abrirDetalheFuncionario(fid){
   fields.forEach(([label,val])=>{
     if(!val||val==='-'&&label==='Data desligamento'&&isAtivo)return;
     html+='<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px">'
-      +'<span style="color:var(--muted)">'+label+'</span><span style="font-weight:500">'+val+'</span></div>';
+      +'<span style="color:var(--muted)">'+label+'</span><span style="font-weight:500;text-align:right;max-width:60%">'+_acEsc(val)+'</span></div>';
   });
   card.innerHTML=html;panel.appendChild(card);
+  if(window._folhaSql===true)panel.appendChild(_funcHistoricoCard(f));
 
   // Actions
   const acoes=document.createElement('div');acoes.style.cssText='display:flex;gap:8px;margin-top:12px;flex-wrap:wrap';
@@ -11205,6 +11412,65 @@ function abrirDetalheFuncionario(fid){
     acoes.appendChild(reativarBtn);
   }
   panel.appendChild(acoes);
+}
+
+// ── Histórico de salário (reajustes com vigência) ──
+function _funcHistoricoCard(f){
+  const card=document.createElement('div');card.className='form-card';card.style.marginTop='12px';
+  const hist=funcSalC.filter(x=>String(x.funcionario_id)===String(f.id)).sort((a,b)=>String(b.vigente_desde).localeCompare(String(a.vigente_desde))||b.id-a.id);
+  card.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div class="form-card-title" style="margin-bottom:0"><span class="dot" style="background:#7B5EA7"></span>Histórico de salário</div>'
+    +'<button type="button" class="g-btn g-btn-edit" id="fh-reaj" style="font-size:12px">+ Registrar reajuste</button></div>'
+    +(hist.length?hist.map((h,ix)=>'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-top:1px solid var(--border);font-size:13px"><div><b style="font-family:var(--mono)">'+_salFmt(h.valor)+'</b> <span style="color:var(--muted)">desde '+(String(h.vigente_desde).slice(0,10)==='2000-01-01'?'o início':fmtD(h.vigente_desde))+'</span>'
+        +(ix===0&&String(h.vigente_desde).slice(0,10)<=new Date().toISOString().slice(0,10)?' '+_selo('vigente','var(--green)','var(--green-pale)'):'')+(h.obs?'<div style="font-size:11px;color:var(--muted)">'+_acEsc(h.obs)+'</div>':'')+'</div>'
+        +'<button type="button" data-rj-rm="'+h.id+'" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button></div>').join('')
+      :'<div style="font-size:12px;color:var(--muted);margin-top:8px">Sem reajustes registrados: vale o salário bruto atual ('+_salFmt(f.salario_bruto)+') em todos os meses. Registre um reajuste para que os meses antigos continuem com o salário da época.</div>');
+  card.querySelector('#fh-reaj').onclick=()=>abrirReajuste(f.id);
+  card.querySelectorAll('[data-rj-rm]').forEach(b=>{b.onclick=()=>excluirReajuste(parseInt(b.dataset.rjRm),f.id);});
+  return card;
+}
+async function _funcAtualizarSalarioAtual(fid){
+  const f=funcionariosC.find(x=>String(x.id)===String(fid));if(!f)return true;
+  const hj=new Date().toISOString().slice(0,10);
+  const h=funcSalC.filter(x=>String(x.funcionario_id)===String(fid)&&String(x.vigente_desde).slice(0,10)<=hj).sort((a,b)=>String(a.vigente_desde).localeCompare(String(b.vigente_desde))||a.id-b.id).pop();
+  if(!h||_salR2(h.valor)===_salR2(f.salario_bruto))return true;
+  const r=await supa.query('PATCH','funcionarios?id=eq.'+fid,{salario_bruto:parseFloat(h.valor)},{'Prefer':'return=representation'});
+  if(!r||!r[0]){toast('Reajuste gravado, mas não foi possível atualizar o salário atual no cadastro.',true);return false;}
+  funcionariosC=funcionariosC.map(x=>String(x.id)===String(fid)?{...x,salario_bruto:parseFloat(h.valor)}:x);return true;
+}
+function abrirReajuste(fid){
+  const f=funcionariosC.find(x=>String(x.id)===String(fid));if(!f)return;
+  const m=_acModal('Registrar reajuste — '+_acEsc(f.nome_completo),
+    _acCampo('Novo salário bruto (R$)','<input class="field-input" type="number" step="0.01" min="0" id="rj-valor" placeholder="0,00">')
+    +_acCampo('Vale a partir de','<input class="field-input" type="date" id="rj-data" value="'+new Date().toISOString().slice(0,10)+'">')
+    +_acCampo('Observação (opcional)','<input class="field-input" id="rj-obs" placeholder="Ex.: Reajuste anual">')
+    +'<div style="font-size:11px;color:var(--muted)">As folhas dos meses a partir dessa data sugerem o novo valor; folhas já lançadas não mudam.</div><div id="rj-aviso" style="font-size:12px;color:var(--red);min-height:16px"></div>'
+    +_acBtns({ok:'Registrar'}),440);
+  m.q('[data-ac="cancelar"]').onclick=m.fechar;
+  m.q('[data-ac="ok"]').onclick=async()=>{
+    const valor=_salR2(m.q('#rj-valor').value),data=m.q('#rj-data').value,obs=m.q('#rj-obs').value.trim();
+    if(!(valor>0)){m.q('#rj-aviso').textContent='Informe o salário.';return;}
+    if(!data){m.q('#rj-aviso').textContent='Informe a data de vigência.';return;}
+    const btn=m.q('[data-ac="ok"]');btn.disabled=true;
+    // primeira vez: guarda o salário atual como base ("desde o início") para os meses antigos não passarem a usar o valor novo
+    if(!funcSalC.some(x=>String(x.funcionario_id)===String(fid))&&_salR2(f.salario_bruto)>0){
+      const b=await supa.post('funcionario_salarios',{funcionario_id:f.id,valor:parseFloat(f.salario_bruto),vigente_desde:'2000-01-01',obs:'Salário anterior (cadastro)'});
+      if(!b||!b[0]){btn.disabled=false;m.q('#rj-aviso').textContent='Não foi possível gravar. Nada foi alterado.';return;}
+      funcSalC.push(b[0]);
+    }
+    const r=await supa.post('funcionario_salarios',{funcionario_id:f.id,valor,vigente_desde:data,obs:obs||null});
+    if(!r||!r[0]){btn.disabled=false;m.q('#rj-aviso').textContent='Não foi possível gravar o reajuste.';return;}
+    funcSalC.push(r[0]);
+    await _funcAtualizarSalarioAtual(f.id);
+    m.fechar();toast('Reajuste registrado');abrirDetalheFuncionario(f.id);
+  };
+}
+async function excluirReajuste(id,fid){
+  if(!confirm('Remover este reajuste do histórico?'))return;
+  const del=await _delConfirmado('funcionario_salarios?id=eq.'+id);
+  if(del===null||!del.length){toast('Não foi possível remover (o banco não apagou). Nada foi alterado.',true);return;}
+  funcSalC=funcSalC.filter(x=>x.id!==id);
+  await _funcAtualizarSalarioAtual(fid);
+  toast('Reajuste removido');abrirDetalheFuncionario(fid);
 }
 
 function abrirDesligamento(fid){
@@ -11238,7 +11504,19 @@ function abrirModalFuncionario(fid){
     +'<div class="field-group"><div class="field-label">Data de nascimento</div><input class="field-input" id="dp-nasc" type="date" value="'+(f?.data_nascimento||'')+'"></div>'
     +'<div class="field-group"><div class="field-label">Data de início</div><input class="field-input" id="dp-inicio" type="date" value="'+(f?.data_inicio||'')+'"></div>'
     +'</div>'
-    +'<div class="field-group"><div class="field-label">Salário bruto (R$)</div><input class="field-input" id="dp-salario" type="number" step="0.01" value="'+(f?.salario_bruto||'')+'"></div>'
+    +'<div class="field-group"><div class="field-label">Salário bruto atual (R$)</div><input class="field-input" id="dp-salario" type="number" step="0.01" value="'+(f?.salario_bruto||'')+'"'+(f&&funcSalC.some(x=>String(x.funcionario_id)===String(f.id))?' readonly title="Há histórico de reajustes: altere em Histórico de salário"':'')+'>'
+    +(f&&funcSalC.some(x=>String(x.funcionario_id)===String(f.id))?'<div style="font-size:11px;color:var(--muted);margin-top:4px">Este funcionário tem histórico de reajustes; para mudar o salário use "Registrar reajuste" na ficha dele.</div>':'')+'</div>'
+    +(window._folhaSql===true?(()=>{
+      const v=k=>_acEsc(f&&f[k]!=null?f[k]:'');
+      const campo=(rot,id,k,tipo,ph)=>'<div class="field-group"><div class="field-label">'+rot+'</div><input class="field-input" id="'+id+'" '+(tipo?'type="'+tipo+'" ':'')+'value="'+v(k)+'"'+(ph?' placeholder="'+ph+'"':'')+'></div>';
+      const bloco=(tit,html,aberto)=>'<details style="margin:6px 0 8px;border:1px solid var(--border);border-radius:10px;padding:8px 12px"'+(aberto?' open':'')+'><summary style="cursor:pointer;font-weight:600;font-size:13px">'+tit+' <span style="font-weight:400;font-size:11px;color:var(--muted)">(opcional)</span></summary><div style="margin-top:8px">'+html+'</div></details>';
+      return bloco('Identificação',campo('CPF','dp-cpf','cpf',null,'000.000.000-00')+campo('RG','dp-rg','rg')+campo('Telefone','dp-tel','telefone')+campo('Endereço','dp-end','endereco')+campo('Contato de emergência','dp-emerg','contato_emergencia',null,'Nome e telefone'),!!(f&&(f.cpf||f.rg||f.telefone||f.endereco||f.contato_emergencia)))
+        +bloco('Contrato','<div class="field-group"><div class="field-label">Cargo / função</div><input class="field-input" id="dp-cargo" value="'+v('cargo')+'" placeholder="Ex.: Auxiliar de granja"></div>'
+          +'<div class="field-group"><div class="field-label">Tipo de vínculo</div><select class="field-input" id="dp-vinculo">'+['','CLT','Informal','Diarista','Prestador de serviço','Outro'].map(o=>'<option value="'+o+'"'+((f&&f.tipo_vinculo||'')===o?' selected':'')+'>'+(o||'Não informado')+'</option>').join('')+'</select></div>'
+          +campo('Dia combinado de pagamento (1 a 31)','dp-diapag','dia_pagamento','number'),!!(f&&(f.cargo||f.tipo_vinculo||f.dia_pagamento)))
+        +bloco('Forma de pagamento','<div class="field-group"><div class="field-label">Forma</div><select class="field-input" id="dp-forma">'+['','PIX','Dinheiro','Transferência','Outro'].map(o=>'<option value="'+o+'"'+((f&&f.forma_pagamento||'')===o?' selected':'')+'>'+(o||'Não informada')+'</option>').join('')+'</select></div>'
+          +campo('Chave PIX / banco e conta','dp-pix','chave_pix'),!!(f&&(f.forma_pagamento||f.chave_pix)));
+    })():'')
     +'<div class="field-group"><div class="field-label">Observações</div><textarea class="field-input" id="dp-obs">'+(f?.obs||'')+'</textarea></div>';
   const row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-top:12px';
   const cancelBtn=document.createElement('button');cancelBtn.className='modal-btn modal-btn-cancel';cancelBtn.textContent='Cancelar';cancelBtn.onclick=()=>document.body.removeChild(overlay);
@@ -11247,6 +11525,10 @@ function abrirModalFuncionario(fid){
     const nome=document.getElementById('dp-nome').value.trim();
     if(!nome){toast('Informe o nome',true);return;}
     const payload={nome_completo:nome,data_nascimento:document.getElementById('dp-nasc').value||null,data_inicio:document.getElementById('dp-inicio').value||null,salario_bruto:parseFloat(document.getElementById('dp-salario').value||0),obs:document.getElementById('dp-obs').value};
+    if(window._folhaSql===true){
+      const g=id=>{const e=document.getElementById(id);return e&&e.value.trim()?e.value.trim():null;};
+      Object.assign(payload,{cpf:g('dp-cpf'),rg:g('dp-rg'),telefone:g('dp-tel'),endereco:g('dp-end'),contato_emergencia:g('dp-emerg'),cargo:g('dp-cargo'),tipo_vinculo:g('dp-vinculo'),dia_pagamento:g('dp-diapag')?parseInt(g('dp-diapag')):null,forma_pagamento:g('dp-forma'),chave_pix:g('dp-pix')});
+    }
     if(f){
       await supa.patch('funcionarios?id=eq.'+f.id,payload);
       funcionariosC=funcionariosC.map(x=>x.id===f.id?{...x,...payload}:x);
@@ -11365,22 +11647,6 @@ function renderSalRateio(formCard){
   }
   const st=document.createElement('div');st.id='dp-sal-status';st.style.cssText='font-size:12px;font-family:var(--mono);margin-top:4px';wrap.appendChild(st);
   _salStatus();
-}
-
-function editarSalario(s,panel){
-  const funcSel=document.getElementById('dp-sal-func');
-  const valInp=document.getElementById('dp-sal-valor');
-  const obsInp=document.getElementById('dp-sal-obs');
-  if(funcSel){Array.from(funcSel.options).forEach(opt=>{if(opt.value.split('|')[0]===s.usuario_nome)funcSel.value=opt.value;});}
-  if(valInp)valInp.value=parseFloat(s.valor||0).toFixed(2);
-  if(obsInp)obsInp.value=s.obs||'';
-  window._editSalId=s.id;
-  const bloco=document.getElementById('dp-sal-rateio-bloco');if(bloco)bloco.style.display='none';
-  const aviso=document.getElementById('dp-sal-edit-aviso');if(aviso)aviso.style.display='block';
-  const saveBtn=document.getElementById('dp-sal-salvar');
-  if(saveBtn){saveBtn.textContent='Atualizar salário';saveBtn.style.background='var(--amber)';}
-  const cancel=document.getElementById('dp-sal-cancelar');if(cancel)cancel.style.display='block';
-  toast('Editando — ajuste e salve');
 }
 
 function renderUsuariosPanel(panel){
@@ -11553,156 +11819,471 @@ async function renderAuditoria(el){
   }
 }
 
+// =============================================
+// FOLHA DE PAGAMENTO (Dep. Pessoal > Salários)
+// Competência = mês trabalhado (é o que vai para o Centro de Custo). Data de pagamento = quando foi pago (é o que vai para o Acerto).
+// Tabelas: folha_funcionario (1 por funcionário/competência), folha_lancamentos (créditos/débitos), funcionario_salarios (reajustes).
+// O Centro de Custo continua lendo `salarios`: a ficha grava lá uma linha por lote (folha_id/funcionario_id preenchidos) = bruto + extras que compõem.
+// =============================================
+let folhasC=[],folhaLancC=[],funcSalC=[];
+window._folhaSql=null;   // null = carregando, true = tabelas existem, false = rodar folha_1_criar.sql
+async function _folhaGet(path){
+  // paginado (PostgREST limita 1000 linhas por resposta); silencioso: tabela inexistente = null
+  let all=[],off=0;
+  for(;;){
+    let r;
+    try{r=await fetch(SUPA_URL+'/rest/v1/'+path,{headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY,'Range-Unit':'items','Range':off+'-'+(off+999)}});}catch(e){return null;}
+    if(!r.ok)return null;
+    const page=await r.json();all=all.concat(page);
+    if(page.length<1000||off>50000)break;
+    off+=1000;
+  }
+  return all;
+}
+async function carregarFolha(){
+  const [f,l,s]=await Promise.all([_folhaGet('folha_funcionario?order=ano.desc,mes.desc,id.asc'),_folhaGet('folha_lancamentos?order=data.asc,id.asc'),_folhaGet('funcionario_salarios?order=vigente_desde.asc,id.asc')]);
+  if(f===null||l===null||s===null){window._folhaSql=false;}
+  else{folhasC=f;folhaLancC=l;funcSalC=s;window._folhaSql=true;}
+  if(window._activeTab==='deptopessoal')renderDeptoPessoal();
+}
+const _nrm=s=>String(s==null?'':s).normalize('NFD').replace(/[̀-ͯ]/g,'').trim().toLowerCase().replace(/\s+/g,' ');
+// A que funcionário pertence uma linha de `salarios`: pelo funcionario_id; no histórico antigo (só nome em texto), pelo nome, se for único no cadastro
+function _funcIdDeSalario(s){
+  if(s.funcionario_id!=null&&s.funcionario_id!=='')return parseInt(s.funcionario_id);
+  const n=_nrm(s.usuario_nome);if(!n)return null;
+  const c=funcionariosC.filter(f=>_nrm(f.nome_completo)===n);
+  return c.length===1?c[0].id:null;
+}
+const _mm2=n=>String(n).padStart(2,'0');
+const _fMesAbr=(ano,mes)=>MESES_CC[mes-1].slice(0,3).toLowerCase()+'/'+ano;
+function funcSalarioVigente(f,ano,mes){
+  const fim=ano+'-'+_mm2(mes)+'-'+_mm2(new Date(ano,mes,0).getDate());
+  const h=funcSalC.filter(x=>String(x.funcionario_id)===String(f.id)&&String(x.vigente_desde).slice(0,10)<=fim)
+    .sort((a,b)=>String(a.vigente_desde).localeCompare(String(b.vigente_desde))||a.id-b.id).pop();
+  return h?(parseFloat(h.valor)||0):(parseFloat(f.salario_bruto)||0);
+}
+const _folhaDe=(fid,ano,mes)=>folhasC.find(x=>String(x.funcionario_id)===String(fid)&&parseInt(x.ano)===ano&&parseInt(x.mes)===mes);
+const _folhaExtras=folhaId=>folhaLancC.filter(x=>String(x.folha_id)===String(folhaId));
+const _salLegadoFunc=(fid,ano,mes)=>salariosC.filter(s=>!s.folha_id&&_funcIdDeSalario(s)===fid&&parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
+// Total a pagar = bruto + todos os créditos − todos os débitos. Custo (Centro de Custo) = bruto + só os lançamentos que compõem o salário.
+function folhaTotais(bruto,extras){
+  let cred=0,deb=0,cc=0,dc=0;
+  extras.forEach(e=>{const v=_salR2(e.valor);if(e.tipo==='credito'){cred+=v;if(e.compoe)cc+=v;}else{deb+=v;if(e.compoe)dc+=v;}});
+  const b=_salR2(bruto);
+  return {bruto:b,cred:_salR2(cred),deb:_salR2(deb),totalPagar:_salR2(b+cred-deb),custo:_salR2(b+cc-dc),credCompoe:_salR2(cc),debCompoe:_salR2(dc)};
+}
+// Situação de um funcionário na competência: {tipo:'folha'|'legado'|'nada', ...}
+function folhaSituacao(f,ano,mes){
+  const fo=_folhaDe(f.id,ano,mes);
+  if(fo){const t=folhaTotais(parseFloat(fo.salario_bruto)||0,_folhaExtras(fo.id));return {tipo:'folha',folha:fo,t,pago:!!fo.data_pagamento};}
+  const lg=_salLegadoFunc(f.id,ano,mes);
+  if(lg.length){const v=_salR2(lg.reduce((a,s)=>a+(parseFloat(s.valor)||0),0));return {tipo:'legado',rows:lg,t:{bruto:v,cred:0,deb:0,totalPagar:v,custo:v}};}
+  return {tipo:'nada'};
+}
+const _selo=(txt,cor,fundo)=>'<span style="display:inline-block;font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;color:'+cor+';background:'+fundo+';white-space:nowrap">'+_acEsc(txt)+'</span>';
+function _folhaSeloSit(sit,ano,mes){
+  if(sit.tipo==='folha')return sit.pago?_selo('Pago em '+fmtD(sit.folha.data_pagamento).slice(0,5),'var(--green)','var(--green-pale)'):_selo('Pendente','var(--amber)','var(--amber-pale)');
+  if(sit.tipo==='legado')return _selo('Lançado (histórico)','var(--muted)','var(--border)');
+  const hj=new Date();
+  return (ano===hj.getFullYear()&&mes===hj.getMonth()+1)?_selo('Sem folha · usa previsão','var(--amber)','var(--amber-pale)'):_selo('Sem lançamento','var(--muted)','var(--border)');
+}
+// funcionários que aparecem na competência: ativos que já tinham começado, desligados que tiveram folha/lançamento no mês
+function _folhaFuncsDoMes(ano,mes){
+  const ini=new Date(ano,mes-1,1),fim=new Date(ano,mes,0,23,59,59);
+  return funcionariosC.filter(f=>{
+    const sit=folhaSituacao(f,ano,mes);
+    if(sit.tipo!=='nada')return true;
+    if(f.status==='desligado')return false;
+    const di=f.data_inicio?parseDateBR(f.data_inicio):null;
+    return !(di&&di>fim);
+  }).sort((a,b)=>String(a.nome_completo).localeCompare(String(b.nome_completo),'pt-BR'));
+}
+
 function renderDPSalarios(panel){
   panel.innerHTML='';
-  window._editSalId=null;   // nunca deixa um "editar" esquecido sobrescrever outro salário depois
-  // Navigation by month
+  window._salRateio={};
   const now=new Date();
   const ano=window._dpSalAno||now.getFullYear();
   const mes=window._dpSalMes||(now.getMonth()+1);
+  window._dpSalAno=ano;window._dpSalMes=mes;
 
-  const navDiv=document.createElement('div');navDiv.className='ficha-nav';navDiv.style.marginBottom='14px';
-  const prevBtn=document.createElement('button');prevBtn.className='ficha-nav-btn';prevBtn.textContent='←';
-  prevBtn.onclick=()=>{let m=mes-1,a=ano;if(m<1){m=12;a--;}window._dpSalAno=a;window._dpSalMes=m;window._salRateio={};renderDPSalarios(panel);};
-  const nextBtn=document.createElement('button');nextBtn.className='ficha-nav-btn';nextBtn.textContent='→';
-  nextBtn.onclick=()=>{let m=mes+1,a=ano;if(m>12){m=1;a++;}window._dpSalAno=a;window._dpSalMes=m;window._salRateio={};renderDPSalarios(panel);};
-  const navLabel=document.createElement('div');navLabel.className='ficha-nav-title';
-  navLabel.textContent=MESES_CC[mes-1]+' '+ano;
-  navDiv.appendChild(prevBtn);navDiv.appendChild(navLabel);navDiv.appendChild(nextBtn);
+  const navDiv=document.createElement('div');navDiv.className='ficha-nav';navDiv.style.marginBottom='6px';
+  const mk=(txt,dm)=>{const b=document.createElement('button');b.className='ficha-nav-btn';b.textContent=txt;b.onclick=()=>{let m=mes+dm,a=ano;if(m<1){m=12;a--;}if(m>12){m=1;a++;}window._dpSalAno=a;window._dpSalMes=m;renderDPSalarios(panel);};return b;};
+  const navLabel=document.createElement('div');navLabel.className='ficha-nav-title';navLabel.textContent=MESES_CC[mes-1]+' '+ano;
+  navDiv.appendChild(mk('←',-1));navDiv.appendChild(navLabel);navDiv.appendChild(mk('→',1));
   panel.appendChild(navDiv);
+  const expl=document.createElement('div');expl.style.cssText='font-size:11px;color:var(--muted);text-align:center;margin-bottom:14px';
+  expl.innerHTML='<b>Competência</b>: mês trabalhado (vai para o Centro de Custo) · <b>Pagamento</b>: dia em que foi pago (vai para o Acerto)';
+  panel.appendChild(expl);
 
-  const salMes=salariosC.filter(s=>parseInt(s.ano)===ano&&parseInt(s.mes)===mes);
-  const total=salMes.reduce((a,s)=>a+(parseFloat(s.valor)||0),0);
-
-  // List salarios
-  if(salMes.length){
-    salMes.forEach(s=>{
-      const row=document.createElement('div');row.className='history-item';row.style.marginBottom='6px';
-      row.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center">'
-        +'<div><div style="font-weight:500;font-size:13px">'+s.usuario_nome+' '+(()=>{const l=s.lote_id!=null?lotesC.find(x=>String(x.id)===String(s.lote_id)):null;const g=l?GALPOES.find(x=>x.id===l.galpao_id):null;return l?'<span style="font-size:10px;font-family:var(--mono);background:var(--green-pale);color:var(--green);border-radius:10px;padding:1px 8px;margin-left:4px">'+(l.codigo||l.id)+(g?' · '+g.nome:'')+'</span>':'<span style="font-size:10px;font-family:var(--mono);background:var(--amber-pale,#fff3d6);color:var(--amber);border-radius:10px;padding:1px 8px;margin-left:4px">sem centro de custo</span>';})()+'</div>'
-        +(s.obs?'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+s.obs+'</div>':'')
-        +'</div>'
-        +'<div style="display:flex;align-items:center;gap:6px">'
-        +'<span style="font-family:var(--mono);font-weight:600;color:var(--text)">R$ '+parseFloat(s.valor||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span>'
-        +'<button id="esal_'+s.id+'" style="font-size:10px;background:var(--blue-pale);color:var(--blue);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">editar</button>'
-        +'<button onclick="deletarSalario('+s.id+')" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button>'
-        +'</div></div>';
-      panel.appendChild(row);
-      const eBtn=document.getElementById('esal_'+s.id);
-      if(eBtn){const _s=s;eBtn.onclick=()=>editarSalario(_s,panel);}
-    });
-    const totDiv=document.createElement('div');
-    totDiv.style.cssText='display:flex;justify-content:space-between;padding:10px 0;font-weight:600;font-size:14px;font-family:var(--mono);border-top:2px solid var(--border);margin-top:6px';
-    totDiv.innerHTML='<span>Total</span><span>R$ '+total.toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span>';
-    panel.appendChild(totDiv);
-  } else {
-    const empty=document.createElement('div');empty.className='history-empty';empty.textContent='Nenhum salário lançado neste mês.';panel.appendChild(empty);
+  if(window._folhaSql===null){panel.insertAdjacentHTML('beforeend','<div class="history-empty">Carregando folha...</div>');return;}
+  if(window._folhaSql===false){
+    panel.insertAdjacentHTML('beforeend','<div class="form-card"><div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Falta criar as tabelas da folha</div>'
+      +'<div style="font-size:13px;color:var(--muted)">Rode o arquivo <b>folha_1_criar.sql</b> no Supabase (SQL Editor, "Run without RLS") e recarregue a página. Enquanto isso, o Centro de Custo continua usando os salários já lançados.</div></div>');
+    return;
   }
 
-  // Add salario form
-  const formCard=document.createElement('div');formCard.className='form-card';formCard.style.marginTop='14px';
-  // Title
-  const formTitle=document.createElement('div');formTitle.className='form-card-title';
-  formTitle.innerHTML='<span class="dot" style="background:#7B5EA7"></span>Lançar salário';
-  formCard.appendChild(formTitle);
-  // Funcionario select
-  const selWrap=document.createElement('div');selWrap.className='field-group';
-  const selLabel=document.createElement('div');selLabel.className='field-label';selLabel.textContent='Funcionário';selWrap.appendChild(selLabel);
-  const sel=document.createElement('select');sel.className='field-input';sel.id='dp-sal-func';
-  const funcs=funcionariosC.filter(f=>f.status!=='desligado');
-  const opts=funcs.length?funcs:usuariosC;
-  sel.innerHTML='<option value="">Selecione...</option>'+opts.map(f=>{
-    const nome=f.nome_completo||f.nome;
-    const sal=f.salario_bruto?parseFloat(f.salario_bruto).toFixed(2):'';
-    return '<option value="'+nome+'|'+(sal||'')+'">'+nome+'</option>';
-  }).join('');
-  selWrap.appendChild(sel);formCard.appendChild(selWrap);
-  // Valor
-  const valWrap=document.createElement('div');valWrap.className='field-group';
-  const valLabel=document.createElement('div');valLabel.className='field-label';valLabel.textContent='Valor (R$)';valWrap.appendChild(valLabel);
-  const valInp=document.createElement('input');valInp.className='field-input';valInp.id='dp-sal-valor';valInp.type='number';valInp.step='0.01';valInp.placeholder='0,00';valWrap.appendChild(valInp);formCard.appendChild(valWrap);
-  // Auto-fill valor on select change
-  sel.onchange=function(){
-    const parts=this.value.split('|');
-    if(parts[1]){valInp.value=parts[1];_salRecalc();}
-  };
-  valInp.oninput=_salRecalc;
-  // Obs
-  const obsWrap=document.createElement('div');obsWrap.className='field-group';
-  const obsLabel=document.createElement('div');obsLabel.className='field-label';obsLabel.textContent='Observação';obsWrap.appendChild(obsLabel);
-  const obsInp=document.createElement('input');obsInp.className='field-input';obsInp.id='dp-sal-obs';obsInp.placeholder='Ex: 13º, férias...';obsWrap.appendChild(obsInp);formCard.appendChild(obsWrap);
-  // Rateio entre centros de custo (lotes)
-  const bloco=document.createElement('div');bloco.id='dp-sal-rateio-bloco';
-  const rateioTitle=document.createElement('div');rateioTitle.style.cssText='font-size:12px;font-weight:600;margin:10px 0 4px';rateioTitle.textContent='Centro de custo (rateio)';
-  bloco.appendChild(rateioTitle);
-  const rateioWrap=document.createElement('div');rateioWrap.id='dp-sal-rateio-wrap';bloco.appendChild(rateioWrap);
-  formCard.appendChild(bloco);
-  const avisoEdit=document.createElement('div');avisoEdit.id='dp-sal-edit-aviso';avisoEdit.style.cssText='display:none;font-size:12px;color:var(--amber);margin:8px 0';
-  avisoEdit.textContent='Editando um lançamento: só funcionário, valor e observação mudam. Para mudar o centro de custo, exclua (×) e lance de novo.';formCard.appendChild(avisoEdit);
-  if(!window._salRateio)window._salRateio={};
+  const funcs=_folhaFuncsDoMes(ano,mes);
+  const sits=funcs.map(f=>({f,sit:folhaSituacao(f,ano,mes)}));
+  // resumo
+  const tot=sits.reduce((a,x)=>{if(x.sit.tipo==='nada')return a;a.pagar+=x.sit.t.totalPagar;a.custo+=x.sit.t.custo;if(x.sit.tipo==='folha'&&x.sit.pago)a.pagos++;else a.pend++;return a;},{pagar:0,custo:0,pagos:0,pend:0});
+  const resumo=document.createElement('div');resumo.className='form-card';resumo.style.marginBottom='12px';
+  resumo.innerHTML='<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start">'
+    +'<div><div style="font-size:11px;color:var(--muted)">Total a pagar na competência</div><div style="font-size:20px;font-weight:700;font-family:var(--mono)">'+_salFmt(tot.pagar)+'</div>'
+    +'<div style="font-size:11px;color:var(--muted);font-family:var(--mono)">Custo no Centro de Custo: '+_salFmt(tot.custo)+'</div></div>'
+    +'<div style="text-align:right;font-size:12px;color:var(--muted)">'+tot.pagos+' pago(s) · '+tot.pend+' pendente(s)<br><button type="button" id="fh-imp-resumo" class="g-btn" style="margin-top:6px;font-size:12px">Imprimir resumo da folha</button></div></div>';
+  panel.appendChild(resumo);
+  resumo.querySelector('#fh-imp-resumo').onclick=()=>_folhaImprimirResumo(ano,mes);
 
-  const saveBtn=document.createElement('button');saveBtn.className='submit-btn';saveBtn.id='dp-sal-salvar';saveBtn.style.marginTop='8px';saveBtn.textContent='Lançar salário';
-  saveBtn.onclick=async()=>{
-    if(saveBtn.disabled)return;
-    const funcVal=document.getElementById('dp-sal-func')?.value;
-    const nomeFunc=funcVal?funcVal.split('|')[0]:'';
-    const valor=_salR2(document.getElementById('dp-sal-valor')?.value||0);
-    const obs=document.getElementById('dp-sal-obs')?.value||'';
-    if(!nomeFunc){toast('Informe o funcionário',true);return;}
-    if(!valor||valor<=0){toast('Informe o valor',true);return;}
-    // Edição de um lançamento existente
-    const editId=window._editSalId;
-    if(editId){
-      saveBtn.disabled=true;
-      const r=await supa.query('PATCH','salarios?id=eq.'+editId,{usuario_nome:nomeFunc,valor,obs},{Prefer:'return=representation'});
-      saveBtn.disabled=false;
-      if(!r||!r[0]){toast('Não foi possível atualizar o salário. Nada foi alterado.',true);return;}
-      salariosC=salariosC.map(x=>x.id===editId?{...x,usuario_nome:nomeFunc,valor,obs}:x);
-      window._editSalId=null;toast('Salário atualizado');renderDPSalarios(panel);return;
+  if(!funcs.length){panel.insertAdjacentHTML('beforeend','<div class="history-empty">Nenhum funcionário cadastrado. Cadastre em Dep. Pessoal > Funcionários.</div>');}
+  sits.forEach(({f,sit})=>{
+    const card=document.createElement('div');card.className='history-item';card.style.cssText='margin-bottom:8px;cursor:pointer';
+    const bruto=sit.tipo==='nada'?funcSalarioVigente(f,ano,mes):sit.t.bruto;
+    let prev='';
+    if(sit.tipo==='nada'){
+      const hj=new Date();
+      if(ano===hj.getFullYear()&&mes===hj.getMonth()+1){
+        const pv=lotesC.reduce((a,l)=>a+salariosPrevisaoLote(l.id,ano,mes).filter(s=>_funcIdDeSalario(s)===f.id).reduce((x,s)=>x+(parseFloat(s.valor)||0),0),0);
+        if(pv>0)prev='<div style="font-size:11px;color:var(--amber);font-family:var(--mono)">Previsão no Centro de Custo: ≈ '+_salFmt(pv)+'</div>';
+      }
     }
-    const ids=Object.keys(window._salRateio||{});
-    let partes;
+    card.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
+      +'<div><div style="font-weight:600;font-size:14px">'+_acEsc(f.nome_completo)+'</div>'
+      +'<div style="font-size:11px;color:var(--muted);font-family:var(--mono)">'+(f.cargo?_acEsc(f.cargo)+' · ':'')+'Bruto '+_salFmt(bruto)+(sit.tipo==='folha'&&(sit.t.cred||sit.t.deb)?' · '+(sit.t.cred?'+'+_salFmt(sit.t.cred):'')+(sit.t.deb?' −'+_salFmt(sit.t.deb):''):'')+'</div>'+prev+'</div>'
+      +'<div style="text-align:right">'+(sit.tipo==='nada'?'':'<div style="font-weight:700;font-family:var(--mono)">'+_salFmt(sit.t.totalPagar)+'</div>')+_folhaSeloSit(sit,ano,mes)+'</div></div>';
+    card.onclick=()=>abrirFichaFolha(f.id,ano,mes);
+    panel.appendChild(card);
+  });
+
+  // lançamentos do mês que não pertencem a nenhum funcionário do cadastro (histórico só com o nome em texto)
+  const orfas=salariosC.filter(s=>parseInt(s.ano)===ano&&parseInt(s.mes)===mes&&!s.folha_id&&_funcIdDeSalario(s)==null);
+  if(orfas.length){
+    const box=document.createElement('div');box.className='form-card';box.style.marginTop='12px';
+    box.innerHTML='<div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Salários sem funcionário no cadastro</div>'
+      +'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Lançados só com o nome. Eles continuam no Centro de Custo, mas não aparecem nas fichas porque o nome não bate com um único funcionário cadastrado.</div>'
+      +orfas.map(s=>{const l=s.lote_id!=null?lotesC.find(x=>String(x.id)===String(s.lote_id)):null;
+        return '<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--border);font-size:13px"><span>'+_acEsc(s.usuario_nome||'(sem nome)')+(l?' <span style="font-size:10px;font-family:var(--mono);color:var(--muted)">'+_acEsc(l.codigo||l.id)+'</span>':'')+'</span>'
+        +'<span style="display:flex;gap:6px;align-items:center"><span style="font-family:var(--mono);font-weight:600">'+_salFmt(s.valor)+'</span><button type="button" onclick="_folhaExcluirSalarioLegado('+s.id+')" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button></span></div>';}).join('');
+    panel.appendChild(box);
+  }
+}
+async function _folhaExcluirSalarioLegado(id){
+  if(!confirm('Remover este lançamento de salário?'))return;
+  const del=await _delConfirmado('salarios?id=eq.'+id);
+  if(del===null){toast('Não foi possível remover (erro de conexão/banco). Nada foi alterado.',true);return;}
+  if(!del.length){toast('O banco NÃO apagou o salário (permissão/política). Nada foi alterado.',true);return;}
+  salariosC=salariosC.filter(x=>x.id!==id);toast('Salário removido');
+  const p=document.querySelector('#tab-deptopessoal > div:last-child');if(p)renderDPSalarios(p);
+}
+
+// ── Ficha do funcionário no mês ──────────────────────────────────────────────────────────
+function _fichaRateioInicial(d,rowsAtuais){
+  const ano=d.ano,mes=d.mes;
+  const lotesMes=_salLotesDoMes(ano,mes).map(l=>String(l.id));
+  const porLote=rows=>{const m={};rows.forEach(r=>{if(r.lote_id==null)return;const k=String(r.lote_id);m[k]=(m[k]||0)+(parseFloat(r.valor)||0);});return m;};
+  let base=porLote(rowsAtuais);
+  if(!Object.keys(base).length){   // sem folha ainda: sugere o rateio do último mês do funcionário (até 3 meses atrás)
+    for(let k=1;k<=3&&!Object.keys(base).length;k++){
+      let m=mes-k,a=ano;while(m<1){m+=12;a--;}
+      base=porLote(salariosC.filter(s=>_funcIdDeSalario(s)===d.fid&&parseInt(s.ano)===a&&parseInt(s.mes)===m));
+    }
+  }
+  let ids=Object.keys(base).filter(k=>lotesMes.includes(k));
+  if(!ids.length&&lotesMes.length===1){ids=[lotesMes[0]];base={[lotesMes[0]]:1};}
+  const tot=ids.reduce((x,k)=>x+base[k],0);
+  const R={};
+  ids.forEach(k=>{R[k]={pct:tot>0?+(base[k]*100/tot).toFixed(4):+(100/ids.length).toFixed(4),valor:0};});
+  window._salRateio=R;
+}
+// total (custo) mudou: recalcula os valores por % e joga a diferença de centavos no último lote
+function _fichaRecalcRateio(){
+  _salRecalc();
+  const ids=Object.keys(window._salRateio||{}),tot=_salTotalForm();
+  if(ids.length&&tot>0){
+    const ult=ids[ids.length-1];
+    const outros=_salR2(ids.slice(0,-1).reduce((x,k)=>x+(window._salRateio[k].valor||0),0));
+    const v=_salR2(tot-outros);
+    window._salRateio[ult]={pct:+(v*100/tot).toFixed(4),valor:v};
+    const vi=document.querySelector('[data-sal-valor="'+ult+'"]'),pi=document.querySelector('[data-sal-pct="'+ult+'"]');
+    if(vi)vi.value=v.toFixed(2);if(pi)pi.value=+(window._salRateio[ult].pct).toFixed(2);
+  }
+  _salStatus();
+}
+const _fichaBadgeTipo=t=>t==='credito'?_selo('Crédito','var(--green)','var(--green-pale)'):_selo('Débito','var(--red)','var(--red-pale)');
+function _fichaHtmlTotais(d){
+  const t=folhaTotais(d.bruto,d.extras);
+  const lin=(rot,val,cor,forte)=>'<div style="display:flex;justify-content:space-between;padding:4px 0;font-size:'+(forte?'15':'13')+'px;'+(forte?'font-weight:700;border-top:2px solid var(--border);margin-top:4px;padding-top:8px':'')+'"><span style="color:'+(forte?'var(--text)':'var(--muted)')+'">'+rot+'</span><span style="font-family:var(--mono);color:'+(cor||'inherit')+'">'+val+'</span></div>';
+  return lin('Salário bruto',_salFmt(t.bruto))
+    +lin('(+) Créditos',_salFmt(t.cred),'var(--green)')
+    +lin('(−) Débitos',_salFmt(t.deb),'var(--red)')
+    +lin('Total a pagar',_salFmt(t.totalPagar),null,true)
+    +'<div style="display:flex;justify-content:space-between;padding:8px 10px;margin-top:8px;border-radius:8px;background:var(--bg);font-size:12px"><span style="color:var(--muted)">Custo no Centro de Custo<br><span style="font-size:10px">bruto + lançamentos que compõem o salário'+(t.credCompoe||t.debCompoe?' ('+(t.credCompoe?'+'+_salFmt(t.credCompoe):'')+(t.debCompoe?' −'+_salFmt(t.debCompoe):'')+')':'')+'</span></span><span style="font-family:var(--mono);font-weight:700">'+_salFmt(t.custo)+'</span></div>';
+}
+function _fichaHtmlExtras(d){
+  if(!d.extras.length)return '<div style="font-size:12px;color:var(--muted);padding:6px 0">Nenhum lançamento. Use o botão abaixo para lançar um crédito (hora extra, bônus…) ou um débito (adiantamento, falta…).</div>';
+  return '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="text-align:left;color:var(--muted);font-size:11px"><th style="padding:4px">Data</th><th style="padding:4px">Descrição</th><th style="padding:4px">Tipo</th><th style="padding:4px">Compõe</th><th style="padding:4px;text-align:right">Valor</th><th></th></tr></thead><tbody>'
+    +d.extras.map((e,i)=>'<tr style="border-top:1px solid var(--border)"><td style="padding:6px 4px;white-space:nowrap;font-family:var(--mono)">'+fmtD(e.data).slice(0,5)+'</td><td style="padding:6px 4px">'+_acEsc(e.descricao)+'</td><td style="padding:6px 4px">'+_fichaBadgeTipo(e.tipo)+'</td>'
+      +'<td style="padding:6px 4px;font-size:11px;color:'+(e.compoe?'var(--text)':'var(--muted)')+'">'+(e.compoe?'Sim (Centro de Custo)':'Não')+'</td>'
+      +'<td style="padding:6px 4px;text-align:right;font-family:var(--mono);font-weight:600;color:'+(e.tipo==='credito'?'var(--green)':'var(--red)')+';white-space:nowrap">'+(e.tipo==='credito'?'+':'−')+_salFmt(e.valor)+'</td>'
+      +'<td style="padding:6px 0;white-space:nowrap;text-align:right"><button type="button" data-fx-ed="'+i+'" style="font-size:10px;background:var(--blue-pale);color:var(--blue);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">editar</button> <button type="button" data-fx-rm="'+i+'" style="font-size:10px;background:var(--red-pale);color:var(--red);border:none;border-radius:4px;padding:2px 6px;cursor:pointer">×</button></td></tr>').join('')
+    +'</tbody></table></div>';
+}
+
+function abrirFichaFolha(fid,ano,mes){
+  const f=funcionariosC.find(x=>String(x.id)===String(fid));if(!f)return;
+  if(window._folhaSql!==true){toast('Rode o SQL da folha (folha_1_criar.sql) antes de usar.',true);return;}
+  fid=f.id;
+  const folha=_folhaDe(fid,ano,mes);
+  const legado=folha?[]:_salLegadoFunc(fid,ano,mes);
+  const rowsAtuais=folha?salariosC.filter(s=>String(s.folha_id)===String(folha.id)):legado;
+  const vig=funcSalarioVigente(f,ano,mes);
+  const d={fid,ano,mes,folhaId:folha?folha.id:null,
+    bruto:folha?(parseFloat(folha.salario_bruto)||0):(legado.length?_salR2(legado.reduce((a,s)=>a+(parseFloat(s.valor)||0),0)):vig),
+    dataPag:folha?String(folha.data_pagamento||'').slice(0,10):'',
+    obs:folha?(folha.obs||''):'',
+    extras:(folha?_folhaExtras(folha.id):[]).map(e=>({id:e.id,data:String(e.data).slice(0,10),descricao:e.descricao||'',tipo:e.tipo,valor:parseFloat(e.valor)||0,compoe:!!e.compoe})),
+    removidos:[],legado:legado.map(s=>s.id)};
+  window._salRateio={};window._dpSalAno=ano;window._dpSalMes=mes;
+  _fichaRateioInicial(d,rowsAtuais);
+  const m=_acModal(_acEsc(f.nome_completo),'<div id="fh-corpo"></div>',640);
+  const corpo=m.q('#fh-corpo');
+  const compTxt=MESES_CC[mes-1]+'/'+ano;
+  corpo.innerHTML='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:-4px 0 12px"><span style="font-size:13px"><b>Competência:</b> '+compTxt+'</span><span id="fh-sel"></span>'
+    +(legado.length?'<span style="font-size:11px;color:var(--amber)">Lançamento do histórico: ao salvar, vira uma folha (o Centro de Custo não muda).</span>':'')+'</div>'
+    +'<div class="form-card" style="margin-bottom:10px"><div class="form-card-title"><span class="dot" style="background:var(--blue)"></span>Pagamento</div>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end"><div class="field-group" style="flex:1 1 160px;margin:0"><div class="field-label">Data do pagamento</div><input class="field-input" type="date" id="fh-datapag" value="'+d.dataPag+'"></div>'
+    +'<button type="button" class="g-btn" id="fh-hoje" style="font-size:12px">Pago hoje</button><button type="button" class="g-btn" id="fh-limpa" style="font-size:12px">Ainda não pago</button></div>'
+    +'<div style="font-size:11px;color:var(--muted);margin-top:6px">A competência é o mês trabalhado; a data de pagamento é o dia em que o dinheiro saiu. Em branco = pendente.</div></div>'
+    +'<div class="form-card" style="margin-bottom:10px"><div class="form-card-title"><span class="dot" style="background:#7B5EA7"></span>Salário bruto</div>'
+    +'<div class="field-group" style="margin:0"><input class="field-input" type="number" step="0.01" min="0" id="fh-bruto" value="'+(d.bruto?d.bruto.toFixed(2):'')+'" placeholder="0,00"></div>'
+    +'<div style="font-size:11px;color:var(--muted);margin-top:6px">Cadastro (vigente em '+_fMesAbr(ano,mes)+'): '+_salFmt(vig)+' <button type="button" id="fh-usacad" class="g-btn" style="font-size:11px;padding:2px 8px;margin-left:4px">usar do cadastro</button> · pode ser ajustado só neste mês.</div></div>'
+    +'<div class="form-card" style="margin-bottom:10px"><div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Créditos e débitos</div><div id="fh-extras"></div>'
+    +'<button type="button" class="g-btn g-btn-edit" id="fh-add" style="margin-top:8px">+ Lançar crédito / débito</button></div>'
+    +'<div class="form-card" style="margin-bottom:10px"><div class="form-card-title"><span class="dot" style="background:var(--green)"></span>Resumo</div><div id="fh-totais"></div></div>'
+    +'<div class="form-card" style="margin-bottom:10px"><div class="form-card-title"><span class="dot" style="background:var(--red)"></span>Centro de custo (rateio do custo)</div>'
+    +'<input type="hidden" id="dp-sal-valor" value="0"><div id="dp-sal-rateio-wrap"></div></div>'
+    +'<div class="field-group"><div class="field-label">Observação</div><input class="field-input" id="fh-obs" value="'+_acEsc(d.obs)+'" placeholder="Opcional"></div>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button type="button" class="modal-btn modal-btn-cancel" id="fh-imp" style="flex:0 0 auto">Imprimir demonstrativo</button>'
+    +(d.folhaId||legado.length?'<button type="button" class="modal-btn" id="fh-excl" style="flex:0 0 auto;background:var(--red-pale);color:var(--red)">Excluir folha</button>':'')
+    +'<button type="button" class="modal-btn modal-btn-cancel" id="fh-cancel" style="flex:1 1 90px">Fechar</button><button type="button" class="modal-btn modal-btn-save" id="fh-salvar" style="flex:1 1 130px">Salvar folha</button></div>';
+  const $=s=>corpo.querySelector(s);
+  const selo=()=>{$('#fh-sel').innerHTML=d.dataPag?_selo('Pago em '+fmtD(d.dataPag),'var(--green)','var(--green-pale)'):_selo(d.folhaId?'Pendente':'Nova folha','var(--amber)','var(--amber-pale)');};
+  const refazExtras=()=>{
+    $('#fh-extras').innerHTML=_fichaHtmlExtras(d);
+    $('#fh-extras').querySelectorAll('[data-fx-ed]').forEach(b=>{b.onclick=()=>_fichaAbrirExtra(d,parseInt(b.dataset.fxEd),()=>{refazExtras();totais();});});
+    $('#fh-extras').querySelectorAll('[data-fx-rm]').forEach(b=>{b.onclick=()=>{const i=parseInt(b.dataset.fxRm);const e=d.extras[i];if(e.id)d.removidos.push(e.id);d.extras.splice(i,1);refazExtras();totais();};});
+  };
+  const totais=()=>{$('#fh-totais').innerHTML=_fichaHtmlTotais(d);const t=folhaTotais(d.bruto,d.extras);$('#dp-sal-valor').value=t.custo>0?t.custo.toFixed(2):'0';_fichaRecalcRateio();};
+  $('#fh-datapag').onchange=e=>{d.dataPag=e.target.value;selo();};
+  $('#fh-hoje').onclick=()=>{const h=new Date();d.dataPag=h.getFullYear()+'-'+_mm2(h.getMonth()+1)+'-'+_mm2(h.getDate());$('#fh-datapag').value=d.dataPag;selo();};
+  $('#fh-limpa').onclick=()=>{d.dataPag='';$('#fh-datapag').value='';selo();};
+  $('#fh-bruto').oninput=e=>{d.bruto=_salR2(e.target.value);totais();};
+  $('#fh-usacad').onclick=()=>{d.bruto=_salR2(vig);$('#fh-bruto').value=vig?vig.toFixed(2):'';totais();};
+  $('#fh-obs').oninput=e=>{d.obs=e.target.value;};
+  $('#fh-add').onclick=()=>_fichaAbrirExtra(d,null,()=>{refazExtras();totais();});
+  $('#fh-cancel').onclick=m.fechar;
+  $('#fh-imp').onclick=()=>_folhaImprimirDemonstrativo(d,f);
+  const ex=$('#fh-excl');if(ex)ex.onclick=()=>_folhaExcluir(d,f,m);
+  $('#fh-salvar').onclick=()=>_folhaSalvar(d,f,m,$('#fh-salvar'));
+  selo();refazExtras();renderSalRateio();totais();
+}
+
+function _fichaAbrirExtra(d,idx,aoSalvar){
+  const e=idx!=null?d.extras[idx]:null;
+  const hj=new Date();const hojeIso=hj.getFullYear()+'-'+_mm2(hj.getMonth()+1)+'-'+_mm2(hj.getDate());
+  const dentro=hj.getFullYear()===d.ano&&hj.getMonth()+1===d.mes;
+  const dataPad=e?e.data:(dentro?hojeIso:d.ano+'-'+_mm2(d.mes)+'-'+_mm2(new Date(d.ano,d.mes,0).getDate()));
+  const rad=(nome,val,tit,sub,on)=>'<label style="flex:1 1 200px;display:flex;align-items:flex-start;gap:8px;padding:10px;border:1.5px solid var(--border);border-radius:10px;cursor:pointer;font-size:13px"><input type="radio" name="'+nome+'" value="'+val+'"'+(on?' checked':'')+' style="margin-top:3px"> <span><b>'+tit+'</b><br><span style="color:var(--muted);font-size:11px">'+sub+'</span></span></label>';
+  const m=_acModal(e?'Editar lançamento':'Lançar crédito ou débito',
+    _acCampo('Data','<input class="field-input" type="date" id="fx-data" value="'+dataPad+'">')
+    +_acCampo('Descrição','<input class="field-input" id="fx-desc" value="'+_acEsc(e?e.descricao:'')+'" placeholder="Ex.: Hora extra, Adiantamento, Falta...">')
+    +'<div class="field-group"><div class="field-label">Tipo</div><div style="display:flex;gap:8px;flex-wrap:wrap">'
+      +rad('fx-tipo','credito','Crédito','Soma ao que o funcionário recebe',e&&e.tipo==='credito')+rad('fx-tipo','debito','Débito','Desconta do que o funcionário recebe',e&&e.tipo==='debito')+'</div></div>'
+    +_acCampo('Valor (R$)','<input class="field-input" type="number" step="0.01" min="0" id="fx-valor" value="'+(e?e.valor.toFixed(2):'')+'" placeholder="0,00">')
+    +'<div class="field-group"><div class="field-label">Compõe o salário?</div><div style="display:flex;gap:8px;flex-wrap:wrap">'
+      +rad('fx-compoe','1','Sim, compõe o salário','Entra no custo do Centro de Custo (ex.: hora extra, bônus, falta)',e&&e.compoe)
+      +rad('fx-compoe','0','Não compõe','Só altera o que é pago; não entra no Centro de Custo (ex.: adiantamento, vale, reembolso)',e&&!e.compoe)+'</div></div>'
+    +'<div id="fx-aviso" style="font-size:12px;color:var(--red);min-height:16px"></div>'
+    +_acBtns({ok:e?'Salvar lançamento':'Adicionar'}),500);
+  m.q('[data-ac="cancelar"]').onclick=m.fechar;
+  m.q('[data-ac="ok"]').onclick=()=>{
+    const data=m.q('#fx-data').value,desc=m.q('#fx-desc').value.trim(),valor=_salR2(m.q('#fx-valor').value);
+    const tipo=_acRadio(m.box,'fx-tipo'),compoe=_acRadio(m.box,'fx-compoe');
+    const av=t=>{m.q('#fx-aviso').textContent=t;};
+    if(!data)return av('Informe a data.');
+    if(!desc)return av('Informe a descrição.');
+    if(!tipo)return av('Escolha Crédito ou Débito.');
+    if(!(valor>0))return av('Informe um valor maior que zero.');
+    if(compoe==null)return av('Informe se o lançamento compõe ou não o salário.');
+    const novo={id:e?e.id:undefined,data,descricao:desc,tipo,valor,compoe:compoe==='1'};
+    if(e)d.extras[idx]=novo;else d.extras.push(novo);
+    d.extras.sort((a,b)=>String(a.data).localeCompare(String(b.data)));
+    m.fechar();aoSalvar();
+  };
+}
+
+// Grava: folha → lançamentos → linhas de `salarios` (uma por lote). Tudo verificado; se algo falhar, a ficha continua aberta e o que já foi gravado é reaproveitado ao tentar de novo.
+async function _folhaSalvar(d,f,m,btn){
+  if(btn.disabled)return;
+  const t=folhaTotais(d.bruto,d.extras);
+  if(!(d.bruto>0)){toast('Informe o salário bruto.',true);return;}
+  if(t.custo<0){toast('O custo (bruto + lançamentos que compõem) ficou negativo. Confira os débitos.',true);return;}
+  const ids=Object.keys(window._salRateio||{});
+  let partes=[];
+  if(t.custo>0){
     if(!ids.length){
-      if(!confirm('Nenhum centro de custo marcado: este salário NÃO entrará no Centro de Custo de nenhum lote.\n\nLançar mesmo assim?'))return;
-      partes=[{lote:null,valor}];
+      if(!confirm('Nenhum centro de custo marcado: o custo de '+_salFmt(t.custo)+' NÃO entrará no Centro de Custo de nenhum lote.\n\nSalvar mesmo assim?'))return;
+      partes=[{lote:null,valor:t.custo}];
     }else{
       const soma=_salR2(ids.reduce((x,id)=>x+(window._salRateio[id].valor||0),0));
-      if(Math.abs(_salR2(valor-soma))>=0.005){toast('A soma dos centros de custo ('+_salFmt(soma)+') não fecha com o salário ('+_salFmt(valor)+'). Ajuste antes de lançar.',true);return;}
+      if(Math.abs(_salR2(t.custo-soma))>=0.005){toast('A soma dos centros de custo ('+_salFmt(soma)+') não fecha com o custo ('+_salFmt(t.custo)+'). Ajuste o rateio.',true);return;}
       const zero=ids.find(id=>!((window._salRateio[id].valor||0)>0));
       if(zero){const l=lotesC.find(x=>String(x.id)===String(zero));toast('O lote '+(l?.codigo||zero)+' está com valor zero. Informe o valor ou desmarque o lote.',true);return;}
       partes=ids.map(id=>({lote:lotesC.find(x=>String(x.id)===String(id))||{id:parseInt(id)},valor:_salR2(window._salRateio[id].valor)}));
     }
-    saveBtn.disabled=true;let feitos=0;
-    for(const pt of partes){
-      saveBtn.textContent='Gravando '+(feitos+1)+' de '+partes.length+'...';
-      const corpo={usuario_nome:nomeFunc,ano,mes,valor:pt.valor,obs:(obs?obs+' ':'')+(pt.lote?'('+(pt.lote.codigo||pt.lote.id)+')':''),usuario_id:null};
-      if(pt.lote){corpo.lote_id=parseInt(pt.lote.id);corpo.galpao_id=pt.lote.galpao_id||null;}
-      const res=await supa.post('salarios',corpo);
-      if(!res||!res[0]){
-        // para no primeiro erro; o que já foi gravado sai do rateio para não duplicar ao tentar de novo
-        partes.slice(0,feitos).forEach(x=>{if(x.lote)delete window._salRateio[x.lote.id];});
-        const f=funcVal,v=document.getElementById('dp-sal-valor').value,o=obs;
-        toast(feitos+' de '+partes.length+' gravados. Falhou no lote '+(pt.lote?(pt.lote.codigo||pt.lote.id):'—')+'. Os já gravados estão na lista; o restante continua no formulário.',true);
-        renderDPSalarios(panel);
-        const fs=document.getElementById('dp-sal-func');if(fs)fs.value=f;
-        const vi=document.getElementById('dp-sal-valor');if(vi)vi.value=_salR2(parseFloat(v)-partes.slice(0,feitos).reduce((x,y)=>x+y.valor,0)).toFixed(2);
-        const oi=document.getElementById('dp-sal-obs');if(oi)oi.value=o;
-        _salDividirIgual();renderSalRateio(formCard);
-        return;
-      }
-      salariosC.push(res[0]);feitos++;
+  }
+  btn.disabled=true;const txt0=btn.textContent;
+  const falha=(msg)=>{btn.disabled=false;btn.textContent=txt0;toast(msg,true);};
+  const REP={'Prefer':'return=representation'};
+  try{
+    // 1) folha
+    btn.textContent='Gravando folha...';
+    const corpoF={funcionario_id:f.id,ano:d.ano,mes:d.mes,salario_bruto:d.bruto,data_pagamento:d.dataPag||null,obs:d.obs||null};
+    if(d.folhaId){
+      const r=await supa.query('PATCH','folha_funcionario?id=eq.'+d.folhaId,corpoF,REP);
+      if(!r||!r[0])return falha('Não foi possível atualizar a folha. Nada foi alterado.');
+      folhasC=folhasC.map(x=>String(x.id)===String(d.folhaId)?{...x,...corpoF}:x);
+    }else{
+      const r=await supa.post('folha_funcionario',corpoF);
+      if(!r||!r[0])return falha('Não foi possível criar a folha (já existe uma para este funcionário/mês?). Nada foi gravado.');
+      d.folhaId=r[0].id;folhasC.push(r[0]);
     }
-    window._salRateio={};
-    toast(feitos===1?'Salário lançado':'Salário lançado em '+feitos+' centros de custo');renderDPSalarios(panel);
-  };
-  formCard.appendChild(saveBtn);
-  const cancelBtn=document.createElement('button');cancelBtn.id='dp-sal-cancelar';cancelBtn.type='button';cancelBtn.className='submit-btn';
-  cancelBtn.style.cssText='display:none;margin-top:6px;background:var(--muted)';cancelBtn.textContent='Cancelar edição';cancelBtn.onclick=()=>renderDPSalarios(panel);
-  formCard.appendChild(cancelBtn);
-  panel.appendChild(formCard);
-  renderSalRateio(formCard);   // só depois de o formulário estar na página (senão as pílulas não aparecem)
+    // 2) créditos/débitos
+    btn.textContent='Gravando lançamentos...';
+    for(const id of d.removidos.slice()){
+      const del=await _delConfirmado('folha_lancamentos?id=eq.'+id);
+      if(del===null||!del.length)return falha('Não foi possível remover um lançamento. Confira e tente de novo.');
+      folhaLancC=folhaLancC.filter(x=>String(x.id)!==String(id));d.removidos=d.removidos.filter(x=>x!==id);
+    }
+    for(const e of d.extras.filter(x=>x.id)){
+      const ant=folhaLancC.find(x=>String(x.id)===String(e.id));
+      const mudou=!ant||String(ant.data).slice(0,10)!==e.data||(ant.descricao||'')!==e.descricao||ant.tipo!==e.tipo||_salR2(ant.valor)!==_salR2(e.valor)||!!ant.compoe!==!!e.compoe;
+      if(!mudou)continue;
+      const c={data:e.data,descricao:e.descricao,tipo:e.tipo,valor:e.valor,compoe:e.compoe};
+      const r=await supa.query('PATCH','folha_lancamentos?id=eq.'+e.id,c,REP);
+      if(!r||!r[0])return falha('Não foi possível atualizar um lançamento. Tente de novo.');
+      folhaLancC=folhaLancC.map(x=>String(x.id)===String(e.id)?{...x,...c}:x);
+    }
+    const novos=d.extras.filter(x=>!x.id);
+    if(novos.length){
+      const r=await supa.post('folha_lancamentos',novos.map(e=>({folha_id:d.folhaId,data:e.data,descricao:e.descricao,tipo:e.tipo,valor:e.valor,compoe:e.compoe})));
+      if(!r||r.length!==novos.length)return falha('Não foi possível gravar os lançamentos novos. Confira a lista e tente de novo.');
+      novos.forEach((e,i)=>{e.id=r[i].id;});folhaLancC.push(...r);
+    }
+    // 3) linhas de salários (Centro de Custo): uma por lote
+    btn.textContent='Atualizando Centro de Custo...';
+    let existentes=salariosC.filter(s=>String(s.folha_id)===String(d.folhaId)||d.legado.includes(s.id));
+    const chave=l=>String(l==null?'null':l);
+    const comp=_fMesAbr(d.ano,d.mes);
+    for(const p of partes){
+      const lid=p.lote?p.lote.id:null;
+      const corpoS={usuario_nome:f.nome_completo,funcionario_id:f.id,folha_id:d.folhaId,ano:d.ano,mes:d.mes,valor:p.valor,obs:'Folha '+comp+(p.lote?' ('+(p.lote.codigo||p.lote.id)+')':''),lote_id:lid,galpao_id:p.lote?(p.lote.galpao_id||null):null};
+      const ex=existentes.find(s=>chave(s.lote_id)===chave(lid));
+      if(ex){
+        const r=await supa.query('PATCH','salarios?id=eq.'+ex.id,corpoS,REP);
+        if(!r||!r[0])return falha('Folha gravada, mas não foi possível atualizar o Centro de Custo. Tente salvar de novo.');
+        salariosC=salariosC.map(s=>s.id===ex.id?{...s,...corpoS}:s);existentes=existentes.filter(s=>s.id!==ex.id);
+      }else{
+        const r=await supa.post('salarios',corpoS);
+        if(!r||!r[0])return falha('Folha gravada, mas não foi possível lançar no Centro de Custo. Tente salvar de novo.');
+        salariosC.push(r[0]);
+      }
+    }
+    for(const s of existentes){   // linhas de lotes que saíram do rateio (derivadas da folha)
+      const del=await _delConfirmado('salarios?id=eq.'+s.id);
+      if(del===null||!del.length)return falha('Folha gravada, mas não foi possível retirar um lote antigo do Centro de Custo. Tente salvar de novo.');
+      salariosC=salariosC.filter(x=>x.id!==s.id);
+    }
+    d.legado=[];
+  }catch(e){console.error(e);return falha('Erro ao salvar a folha: '+(e.message||e));}
+  m.fechar();window._salRateio={};
+  toast('Folha de '+f.nome_completo+' salva');
+  const p=document.querySelector('#tab-deptopessoal > div:last-child');if(p&&window._dpSub==='salarios')renderDPSalarios(p);
 }
 
+async function _folhaExcluir(d,f,m){
+  const msg='Excluir a folha de '+f.nome_completo+' ('+_fMesAbr(d.ano,d.mes)+')?\n\nIsso remove os créditos/débitos e o custo dela no Centro de Custo daquele mês. Não pode ser desfeito.';
+  if(!confirm(msg))return;
+  const sal=salariosC.filter(s=>(d.folhaId&&String(s.folha_id)===String(d.folhaId))||d.legado.includes(s.id));
+  for(const s of sal){
+    const del=await _delConfirmado('salarios?id=eq.'+s.id);
+    if(del===null||!del.length){toast('Não foi possível remover o custo do Centro de Custo. Nada mais foi apagado.',true);return;}
+    salariosC=salariosC.filter(x=>x.id!==s.id);
+  }
+  if(d.folhaId){
+    const l=await _delConfirmado('folha_lancamentos?folha_id=eq.'+d.folhaId);
+    if(l===null){toast('Não foi possível remover os lançamentos da folha. Tente de novo.',true);return;}
+    folhaLancC=folhaLancC.filter(x=>String(x.folha_id)!==String(d.folhaId));
+    const fo=await _delConfirmado('folha_funcionario?id=eq.'+d.folhaId);
+    if(fo===null||!fo.length){toast('Não foi possível remover a folha. Tente de novo.',true);return;}
+    folhasC=folhasC.filter(x=>String(x.id)!==String(d.folhaId));
+  }
+  m.fechar();window._salRateio={};toast('Folha excluída');
+  const p=document.querySelector('#tab-deptopessoal > div:last-child');if(p&&window._dpSub==='salarios')renderDPSalarios(p);
+}
+
+// ── Impressão ────────────────────────────────────────────────────────────────────────────
+function _folhaAbrirImpressao(titulo,corpo,largura){
+  const win=window.open('','_blank');
+  if(!win){toast('O navegador bloqueou a janela de impressão. Permita pop-ups para este site.',true);return;}
+  win.document.write('<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>'+_acEsc(titulo)+'</title><style>'
+    +'*{margin:0;padding:0;box-sizing:border-box}'
+    +"body{font-family:'Segoe UI',Arial,sans-serif;font-size:12px;color:#000;padding:16px;max-width:"+(largura||'190mm')+";margin:0 auto}"
+    +'h1{font-size:16px}h2{font-size:13px;margin:14px 0 6px}.sub{color:#444;font-size:11px;margin-top:2px}'
+    +'table{width:100%;border-collapse:collapse;margin-top:6px}th{background:#000;color:#fff;text-align:left;padding:5px 6px;font-size:11px}td{padding:5px 6px;border-bottom:1px solid #999}'
+    +'.n{text-align:right;white-space:nowrap;font-family:Consolas,monospace}tr.tot td{font-weight:700;border-top:2px solid #000;border-bottom:none}'
+    +'.cab{border-bottom:2px solid #000;padding-bottom:8px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:flex-end;gap:10px}'
+    +'.ass{margin-top:46px;display:flex;gap:30px}.ass div{flex:1;border-top:1px solid #000;padding-top:4px;font-size:11px;text-align:center}'
+    +'@media print{body{padding:8px}button{display:none!important}th{-webkit-print-color-adjust:exact;print-color-adjust:exact;background:#000!important;color:#fff!important}tr{page-break-inside:avoid}@page{size:A4;margin:10mm}}'
+    +'</style></head><body>'
+    +'<button onclick="window.close()" style="position:fixed;top:10px;left:10px;padding:9px 16px;background:#000;color:#fff;border:none;border-radius:6px;font-size:12px;font-weight:700;cursor:pointer;z-index:999">← Voltar ao sistema</button>'
+    +'<div style="height:36px"></div>'+corpo
+    +'<script>window.onload=function(){window.print();}<\/script></body></html>');
+  win.document.close();
+}
+const _fR=n=>'R$ '+(parseFloat(n)||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+function _folhaImprimirDemonstrativo(d,f){
+  const t=folhaTotais(d.bruto,d.extras);
+  const comp=MESES_CC[d.mes-1]+'/'+d.ano;
+  const linhas=d.extras.map(e=>'<tr><td>'+fmtD(e.data)+'</td><td>'+_acEsc(e.descricao)+'</td><td>'+(e.tipo==='credito'?'Crédito':'Débito')+'</td><td>'+(e.compoe?'Compõe o salário':'Não compõe')+'</td><td class="n">'+(e.tipo==='credito'?_fR(e.valor):'')+'</td><td class="n">'+(e.tipo==='debito'?_fR(e.valor):'')+'</td></tr>').join('')
+    ||'<tr><td colspan="6" style="color:#555">Sem créditos ou débitos.</td></tr>';
+  const corpo='<div class="cab"><div><h1>Demonstrativo de pagamento</h1><div class="sub">Granja Santa Gema</div></div><div style="text-align:right"><div style="font-size:14px;font-weight:700">'+_acEsc(f.nome_completo)+'</div>'
+    +'<div class="sub">'+(f.cargo?_acEsc(f.cargo)+' · ':'')+(f.cpf?'CPF '+_acEsc(f.cpf):'')+'</div></div></div>'
+    +'<table style="margin-top:0"><tr><td><b>Competência</b></td><td>'+comp+'</td><td><b>Data do pagamento</b></td><td>'+(d.dataPag?fmtD(d.dataPag):'Pendente')+'</td></tr></table>'
+    +'<h2>Salário</h2><table><tr><td>Salário bruto</td><td class="n">'+_fR(t.bruto)+'</td></tr></table>'
+    +'<h2>Créditos e débitos</h2><table><thead><tr><th>Data</th><th>Descrição</th><th>Tipo</th><th>Compõe</th><th class="n">Crédito</th><th class="n">Débito</th></tr></thead><tbody>'+linhas+'</tbody>'
+    +'<tfoot><tr class="tot"><td colspan="4">Totais</td><td class="n">'+_fR(t.cred)+'</td><td class="n">'+_fR(t.deb)+'</td></tr></tfoot></table>'
+    +'<h2>Resumo</h2><table><tr><td>Salário bruto</td><td class="n">'+_fR(t.bruto)+'</td></tr><tr><td>(+) Créditos</td><td class="n">'+_fR(t.cred)+'</td></tr><tr><td>(−) Débitos</td><td class="n">'+_fR(t.deb)+'</td></tr>'
+    +'<tr class="tot"><td>TOTAL A PAGAR</td><td class="n" style="font-size:14px">'+_fR(t.totalPagar)+'</td></tr></table>'
+    +(d.obs?'<div class="sub" style="margin-top:10px">Obs.: '+_acEsc(d.obs)+'</div>':'')
+    +'<div class="ass"><div>Granja Santa Gema</div><div>'+_acEsc(f.nome_completo)+'</div></div>'
+    +'<div class="sub" style="margin-top:14px">Emitido em '+new Date().toLocaleString('pt-BR')+'</div>';
+  _folhaAbrirImpressao('Demonstrativo — '+f.nome_completo+' — '+comp,corpo,'190mm');
+}
+function _folhaImprimirResumo(ano,mes){
+  const funcs=_folhaFuncsDoMes(ano,mes).map(f=>({f,sit:folhaSituacao(f,ano,mes)})).filter(x=>x.sit.tipo!=='nada');
+  if(!funcs.length){toast('Não há folhas lançadas nesta competência para imprimir.',true);return;}
+  const S=funcs.reduce((a,x)=>{a.b+=x.sit.t.bruto;a.c+=x.sit.t.cred;a.d+=x.sit.t.deb;a.p+=x.sit.t.totalPagar;a.k+=x.sit.t.custo;return a;},{b:0,c:0,d:0,p:0,k:0});
+  const comp=MESES_CC[mes-1]+'/'+ano;
+  const corpo='<div class="cab"><div><h1>Resumo da folha de pagamento</h1><div class="sub">Granja Santa Gema</div></div><div style="text-align:right"><div style="font-size:14px;font-weight:700">Competência '+comp+'</div></div></div>'
+    +'<table><thead><tr><th>Funcionário</th><th class="n">Bruto</th><th class="n">Créditos</th><th class="n">Débitos</th><th class="n">Total a pagar</th><th class="n">Custo (C. Custo)</th><th>Situação</th></tr></thead><tbody>'
+    +funcs.map(({f,sit})=>'<tr><td>'+_acEsc(f.nome_completo)+'</td><td class="n">'+_fR(sit.t.bruto)+'</td><td class="n">'+_fR(sit.t.cred)+'</td><td class="n">'+_fR(sit.t.deb)+'</td><td class="n"><b>'+_fR(sit.t.totalPagar)+'</b></td><td class="n">'+_fR(sit.t.custo)+'</td>'
+      +'<td>'+(sit.tipo==='folha'?(sit.pago?'Pago em '+fmtD(sit.folha.data_pagamento):'Pendente'):'Histórico')+'</td></tr>').join('')
+    +'</tbody><tfoot><tr class="tot"><td>Total</td><td class="n">'+_fR(S.b)+'</td><td class="n">'+_fR(S.c)+'</td><td class="n">'+_fR(S.d)+'</td><td class="n">'+_fR(S.p)+'</td><td class="n">'+_fR(S.k)+'</td><td></td></tr></tfoot></table>'
+    +'<div class="sub" style="margin-top:12px">Total a pagar = bruto + créditos − débitos. Custo = bruto + lançamentos que compõem o salário (valor que entra no Centro de Custo).</div>'
+    +'<div class="sub" style="margin-top:6px">Emitido em '+new Date().toLocaleString('pt-BR')+'</div>';
+  _folhaAbrirImpressao('Resumo da folha — '+comp,corpo,'277mm');
+}
 
 // =============================================
 // PRODUCAO — ENTREPOSTO GROTA
@@ -12701,40 +13282,40 @@ function _validarEstoqueInsumos(unidade,quantidade,entreposto){
   return null;
 }
 
-async function _debitarInsumosEmpenho(unidade,quantidade,editEmp,entreposto,dataEmpenho,empenhoId){
+async function _debitarInsumosEmpenho(unidade,quantidade,editEmp,entreposto,dataEmpenho,empenhoId,afetadosExtra){
   const dataMovStr=dataEmpenho?dataEmpenho+'T12:00:00':null;
-  const afetados=[];
+  const afetados=[...(afetadosExtra||[])];
+  const movs=[];
+  const mov=(prod,q)=>{movs.push({produto_id:prod.id,produto_nome:prod.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:q,unidade:prod.unidade,entreposto,created_at:dataMovStr});afetados.push(prod.id);};
+  let ret={ins_pente_id:null,ins_separador_id:null,ins_caixa_id:null};
   if(unidade==='pente'){
     const penteId=parseInt(document.getElementById('ins-pente')?.value||0);
-    if(penteId){
-      const p=produtosC.find(x=>x.id===penteId);
-      if(p){
-        await supa.post('estoque_movimentos',{produto_id:penteId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade,unidade:p.unidade,entreposto,created_at:dataMovStr});
-        afetados.push(penteId);
-      }
-    }
-    await recalcularEstoqueEPeps(afetados);
-    return {ins_pente_id:penteId||null,ins_separador_id:null,ins_caixa_id:null};
+    const p=penteId?produtosC.find(x=>x.id===penteId):null;
+    if(p)mov(p,quantidade);
+    ret={ins_pente_id:penteId||null,ins_separador_id:null,ins_caixa_id:null};
   } else if(unidade==='caixa'){
     const penteId=parseInt(document.getElementById('ins-pente')?.value||0);
     const sepId=parseInt(document.getElementById('ins-separador')?.value||0);
     const caixaId=parseInt(document.getElementById('ins-caixa')?.value||0);
     const qtdCaixas=quantidade;
-    if(penteId){const p=produtosC.find(x=>x.id===penteId);if(p){await supa.post('estoque_movimentos',{produto_id:penteId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qtdCaixas*14,unidade:p.unidade,entreposto,created_at:dataMovStr});afetados.push(penteId);}}
-    if(sepId){const p=produtosC.find(x=>x.id===sepId);if(p){await supa.post('estoque_movimentos',{produto_id:sepId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qtdCaixas,unidade:p.unidade,entreposto,created_at:dataMovStr});afetados.push(sepId);}}
-    if(caixaId){const p=produtosC.find(x=>x.id===caixaId);if(p){await supa.post('estoque_movimentos',{produto_id:caixaId,produto_nome:p.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qtdCaixas,unidade:p.unidade,entreposto,created_at:dataMovStr});afetados.push(caixaId);}}
+    const pP=penteId?produtosC.find(x=>x.id===penteId):null,pS=sepId?produtosC.find(x=>x.id===sepId):null,pC=caixaId?produtosC.find(x=>x.id===caixaId):null;
+    if(pP)mov(pP,qtdCaixas*14);
+    if(pS)mov(pS,qtdCaixas);
+    if(pC)mov(pC,qtdCaixas);
     // Fita: baixa automática, 2 pedaços (2/180 de rolo) por caixa.
     const _pf=_fitaProduto();
-    if(_pf){const qf=_fitaQtdParaCaixas(qtdCaixas);if(qf>0){await supa.post('estoque_movimentos',{produto_id:_pf.id,produto_nome:_pf.descricao,tipo_movimento:'saida',origem:'empenho',origem_id:empenhoId||null,quantidade:qf,unidade:_pf.unidade,entreposto,created_at:dataMovStr});afetados.push(_pf.id);}}
+    if(_pf){const qf=_fitaQtdParaCaixas(qtdCaixas);if(qf>0)mov(_pf,qf);}
     else if(!window._avisouFitaProd){window._avisouFitaProd=true;toast('Fita não baixada: cadastre exatamente UM produto de fita (categoria Fita, Insumo produção).',true);}
-    await recalcularEstoqueEPeps(afetados);
-    return {ins_pente_id:penteId||null,ins_separador_id:sepId||null,ins_caixa_id:caixaId||null};
+    ret={ins_pente_id:penteId||null,ins_separador_id:sepId||null,ins_caixa_id:caixaId||null};
   }
-  return {ins_pente_id:null,ins_separador_id:null,ins_caixa_id:null};
+  // Uma única gravação (lote) em vez de uma por insumo: mais rápido e atômico (ou grava tudo, ou nada).
+  if(movs.length)await supa.post('estoque_movimentos',movs);
+  await recalcularEstoqueEPeps(afetados);
+  return ret;
 }
 
-async function _estornarInsumosEmpenho(emp,entreposto){
-  if(!emp)return;
+async function _estornarInsumosEmpenho(emp,entreposto,adiarRecalculo){
+  if(!emp)return [];
   const unidade=emp.unidade;
   const afetados=[];
   // Nunca apaga do ledger: marca como cancelado para preservar o historico de auditoria
@@ -12747,7 +13328,9 @@ async function _estornarInsumosEmpenho(emp,entreposto){
     if(emp.ins_separador_id)afetados.push(emp.ins_separador_id);
     if(emp.ins_caixa_id)afetados.push(emp.ins_caixa_id);
   }
+  if(adiarRecalculo)return afetados;   // quem chamou recalcula junto com a nova baixa
   await recalcularEstoqueEPeps(afetados);
+  return afetados;
 }
 
 function abrirModalEmpenho(data,estoqueOvos,editEmp){
@@ -12818,8 +13401,8 @@ function abrirModalEmpenho(data,estoqueOvos,editEmp){
     if(isEdit){
       // Estornar insumos antigos antes de debitar novos
       if(q<empQtdVinculada(editEmp)-0.0001){toast('Este empenho já tem '+_embN(empQtdVinculada(editEmp))+' vinculado(s) a vendas. Desvincule antes de reduzir a quantidade.',true);return false;}
-      await _estornarInsumosEmpenho(editEmp,'grota');
-      const ins=await _debitarInsumosEmpenho(unidNome,q,editEmp,'grota',data,editEmp.id);
+      const _afEstorno=await _estornarInsumosEmpenho(editEmp,'grota',true);
+      const ins=await _debitarInsumosEmpenho(unidNome,q,editEmp,'grota',data,editEmp.id,_afEstorno);
       entrepostoEmpenhoC=entrepostoEmpenhoC.map(e=>e.id===editEmp.id?{...e,produto_id:parseInt(prodId),produto_nome:prodNome,quantidade:q,unidade:unidNome,ovos_equivalentes:eq,obs:obsInp.value,...ins}:e);
       toast('Empenho atualizado!');
     } else {
@@ -13389,8 +13972,8 @@ function abrirModalEmpenhoMatriz(data,estoqueOvos,editEmp){
     }
     if(isEdit){
       if(q<empQtdVinculada(editEmp)-0.0001){toast('Este empenho já tem '+_embN(empQtdVinculada(editEmp))+' vinculado(s) a vendas. Desvincule antes de reduzir a quantidade.',true);return false;}
-      await _estornarInsumosEmpenho(editEmp,'matriz');
-      const ins=await _debitarInsumosEmpenho(unidNome,q,editEmp,'matriz',data,editEmp.id);
+      const _afEstorno=await _estornarInsumosEmpenho(editEmp,'matriz',true);
+      const ins=await _debitarInsumosEmpenho(unidNome,q,editEmp,'matriz',data,editEmp.id,_afEstorno);
       await supa.patch('entreposto_empenho?id=eq.'+editEmp.id,{produto_id:parseInt(prodId),produto_nome:prodNome,quantidade:q,unidade:unidNome,ovos_equivalentes:eq,obs:obsInp.value,...ins});
       entrepostoEmpenhoC=entrepostoEmpenhoC.map(e=>e.id===editEmp.id?{...e,produto_id:parseInt(prodId),produto_nome:prodNome,quantidade:q,unidade:unidNome,ovos_equivalentes:eq,obs:obsInp.value,...ins}:e);
       toast('Empenho atualizado!');
