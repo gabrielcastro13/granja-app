@@ -343,7 +343,7 @@ select.field-input{cursor:pointer}
     <h3 id="modal-lote-title">Novo lote</h3>
     <input type="hidden" id="modal-lote-id">
     <input type="hidden" id="modal-lote-galpao">
-    <div class="field-group"><div class="field-label">Raça da galinha</div><input class="field-input" id="lote-raca" placeholder="Ex: Hisex White"></div>
+    <div class="field-group"><div class="field-label">Linhagem da galinha</div><select class="field-input" id="lote-linhagem" style="display:none"></select><input class="field-input" id="lote-raca" placeholder="Ex: Hisex White"><div id="lote-linhagem-hint" style="font-size:11px;color:var(--muted);margin-top:4px"></div></div>
     <div class="field-row">
       <div class="field-group"><div class="field-label">Nascimento</div><input class="field-input" id="lote-nascimento" type="date"></div>
       <div class="field-group"><div class="field-label">Chegada na granja</div><input class="field-input" id="lote-chegada" type="date"></div>
@@ -1194,6 +1194,7 @@ async function loadAll(){
   if(saidasAbate_db)saidasAbateC=saidasAbate_db;
   if(mudas_db!==null)mudasC=mudas_db;
   if(vinc_db!==null)empenhoVinculosC=vinc_db;
+  carregarLinhagens().then(()=>{if(window._activeTab==='postura'&&window._posturaSubTab==='linhagens')renderLinhagens();if(typeof renderInicioDesempenho==='function')renderInicioDesempenho();});   // linhagens (se as tabelas não existirem, o lote continua com texto livre)
   carregarFolha();   // folha de pagamento (tabelas novas; se não existirem, só desliga a tela nova)
   if(perms){perms.forEach(p=>{if(!nivelPermissoes[p.nivel])nivelPermissoes[p.nivel]={};nivelPermissoes[p.nivel][p.aba]=p.permitido;});}
   setSS('online');
@@ -1227,10 +1228,12 @@ async function _carregarDadosPesadosBackground(){
       const sub=window._posturaSubTab||'registrar';
       if(sub==='historico')renderHist();
       if(sub==='estatisticas'&&typeof renderEstatisticas==='function')renderEstatisticas();
+      if(sub==='dashboard'&&typeof renderComparativoLinhagem==='function')renderComparativoLinhagem();
     }
     if(tabAtiva==='producao'&&typeof renderProducao==='function')renderProducao();
     if(tabAtiva==='centrocusto'&&typeof renderCentrocusto==='function')renderCentrocusto();
     renderAlerts();
+    if(typeof renderInicioDesempenho==='function')renderInicioDesempenho();
   }catch(e){
     console.error('Erro ao carregar dados em background:',e);
   }finally{
@@ -1640,7 +1643,9 @@ function abrirModalEditarLote(loteId){
   const overlay=document.createElement('div');overlay.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:199;display:flex;align-items:flex-end;justify-content:center';
   const box=document.createElement('div');box.style.cssText='background:var(--card);border-radius:16px 16px 0 0;padding:20px;width:100%;max-width:600px;max-height:calc(90vh / var(--ui-zoom,1));overflow-y:auto;box-shadow:var(--shadow)';
   box.innerHTML='<h3 style="margin-bottom:16px">Editar dados do lote</h3>'
-    +'<div class="field-group"><div class="field-label">Raça</div><input class="field-input" id="el-raca" value="'+(lote.raca||'')+'"></div>'
+    +(_linhUsa()
+      ?'<div class="field-group"><div class="field-label">Linhagem</div><select class="field-input" id="el-linhagem">'+_linhOpcoesHtml(lote.linhagem_id)+'</select>'+((lote.linhagem_id==null&&lote.raca)?'<div style="font-size:11px;color:var(--muted);margin-top:4px">Texto atual deste lote: "'+_acEsc(lote.raca)+'". Escolha a linhagem correspondente.</div>':'')+'</div>'
+      :'<div class="field-group"><div class="field-label">Linhagem</div><input class="field-input" id="el-raca" value="'+_acEsc(lote.raca||'')+'"></div>')
     +'<div class="field-row">'
     +'<div class="field-group"><div class="field-label">Data de nascimento</div><input class="field-input" id="el-nasc" type="date" value="'+(lote.nascimento||'')+'"></div>'
     +'<div class="field-group"><div class="field-label">Data de chegada</div><input class="field-input" id="el-cheg" type="date" value="'+(lote.data_chegada||'')+'"></div>'
@@ -1654,8 +1659,10 @@ function abrirModalEditarLote(loteId){
   const cancelBtn=document.createElement('button');cancelBtn.className='modal-btn modal-btn-cancel';cancelBtn.textContent='Cancelar';cancelBtn.onclick=()=>document.body.removeChild(overlay);
   const saveBtn=document.createElement('button');saveBtn.className='modal-btn modal-btn-save';saveBtn.textContent='Salvar';
   saveBtn.onclick=async()=>{
+    const linEd=_linhLer('el-linhagem','el-raca');
     const payload={
-      raca:document.getElementById('el-raca').value.trim(),
+      raca:linEd.ok?linEd.raca:'',
+      ...(linEd.linhagem_id!==undefined?{linhagem_id:linEd.linhagem_id}:{}),
       nascimento:document.getElementById('el-nasc').value||null,
       data_chegada:document.getElementById('el-cheg').value||null,
       responsavel_atual:document.getElementById('el-resp').value.trim(),
@@ -1663,7 +1670,7 @@ function abrirModalEditarLote(loteId){
       valor_unitario_ave:parseFloat(document.getElementById('el-valor-ave')?.value||0)||null,
       obs:document.getElementById('el-obs').value
     };
-    if(!payload.raca){toast('Informe a raça',true);return;}
+    if(!payload.raca){toast('Selecione a linhagem',true);return;}
     const res=await supa.patch('lotes?id=eq.'+loteId,payload);
     if(res===null)return; // erro ja mostrado pelo supa.patch — nao finge sucesso se o PATCH falhou
     lotesC=lotesC.map(l=>l.id===loteId?{...l,...payload}:l);
@@ -1712,7 +1719,7 @@ async function renderDetail(gid, loteId){
   if(sem!==null&&isAtivo)html+='<div class="lote-semanas-badge '+semCls+'" style="margin-bottom:12px">'+sem+' semanas de vida</div>';
 
   html+='<div class="lote-info-grid">';
-  html+='<div class="lote-info-item"><div class="lote-info-label">Raça</div><div class="lote-info-value">'+lote.raca+'</div></div>';
+  html+='<div class="lote-info-item"><div class="lote-info-label">Linhagem</div><div class="lote-info-value">'+lote.raca+'</div></div>';
   if(isAtivo)html+='<div class="lote-info-item"><div class="lote-info-label">Galinhas hoje</div><div class="lote-info-value" style="display:flex;align-items:center;gap:8px">'+aves.toLocaleString('pt-BR')+' <button class="g-btn" style="font-size:10px;padding:2px 8px" id="btn-ajustar-'+gid+'">ajustar</button><button class="g-btn" style="font-size:10px;padding:2px 8px;background:var(--blue-pale);color:var(--blue)" id="btn-recalcular-'+gid+'" title="Recalcula a partir das aves iniciais do lote menos todas as mortes registradas">recalcular</button></div></div>';
   html+='<div class="lote-info-item"><div class="lote-info-label">Chegada</div><div class="lote-info-value">'+fmtD(lote.data_chegada)+'</div></div>';
   html+='<div class="lote-info-item"><div class="lote-info-label">Nascimento</div><div class="lote-info-value">'+fmtD(lote.nascimento)+'</div></div>';
@@ -1801,6 +1808,7 @@ function abrirModalLote(gid){
   ['lote-nascimento','lote-chegada'].forEach(id=>{document.getElementById(id).value='';});
   document.getElementById('lote-responsavel').value='';
   document.getElementById('lote-aves').value='';
+  _loteLinhagemModal(null);
   document.getElementById('modal-lote').classList.remove('hidden');
 }
 function abrirModalLoteEd(lid){
@@ -1808,19 +1816,20 @@ function abrirModalLoteEd(lid){
   document.getElementById('modal-lote-title').textContent='Editar lote';
   document.getElementById('modal-lote-id').value=lid;
   document.getElementById('modal-lote-galpao').value=lote.galpao_id;
-  document.getElementById('lote-raca').value=lote.raca||'';  document.getElementById('lote-nascimento').value=lote.nascimento||'';  document.getElementById('lote-chegada').value=lote.data_chegada||'';  document.getElementById('lote-responsavel').value=lote.responsavel_atual||'';  document.getElementById('lote-aves').value=lote.aves_iniciais||'';  document.getElementById('lote-obs').value=lote.obs||'';  document.getElementById('modal-lote').classList.remove('hidden');
+  document.getElementById('lote-raca').value=lote.raca||'';  document.getElementById('lote-nascimento').value=lote.nascimento||'';  document.getElementById('lote-chegada').value=lote.data_chegada||'';  document.getElementById('lote-responsavel').value=lote.responsavel_atual||'';  document.getElementById('lote-aves').value=lote.aves_iniciais||'';  document.getElementById('lote-obs').value=lote.obs||'';  _loteLinhagemModal(lote);  document.getElementById('modal-lote').classList.remove('hidden');
 }
 async function salvarLote(){
   const id=document.getElementById('modal-lote-id').value;
   const gid=document.getElementById('modal-lote-galpao').value;
-  const raca=document.getElementById('lote-raca').value.trim();
+  const linLida=_linhLer('lote-linhagem','lote-raca');
+  const raca=linLida.ok?linLida.raca:'';
   const nasc=document.getElementById('lote-nascimento').value;
   const cheg=document.getElementById('lote-chegada').value;
   const resp=document.getElementById('lote-responsavel').value;
   const aves=parseInt(document.getElementById('lote-aves').value||0);
   const valorAve=parseFloat(document.getElementById('lote-valor-ave')?.value||0)||null;
   const obs=document.getElementById('lote-obs').value;
-  if(!raca){toast('Informe a raça',true);return;}
+  if(!raca){toast('Selecione a linhagem',true);return;}
   const gNome=(GALPOES.find(g=>g.id===gid)||{}).nome||gid;
   // Generate codigo for new lote
   let codigo='';
@@ -1838,7 +1847,7 @@ async function salvarLote(){
     },0);
     codigo=prefix+String(maxSeq+1).padStart(3,'0');
   }
-  const payload={galpao_id:gid,galpao_nome:gNome,raca,nascimento:nasc||null,data_chegada:cheg||null,responsavel_atual:resp,aves_iniciais:aves,valor_unitario_ave:valorAve,status:'ativo',obs,...(codigo?{codigo}:{})};
+  const payload={galpao_id:gid,galpao_nome:gNome,raca,...(linLida.linhagem_id!==undefined?{linhagem_id:linLida.linhagem_id}:{}),nascimento:nasc||null,data_chegada:cheg||null,responsavel_atual:resp,aves_iniciais:aves,valor_unitario_ave:valorAve,status:'ativo',obs,...(codigo?{codigo}:{})};
   let lid;
   if(id){
     await supa.patch('lotes?id=eq.'+id,payload);lid=parseInt(id);
@@ -2436,131 +2445,6 @@ function resetForm(){
   const fdate=document.getElementById('data-registro-input');if(fdate)fdate.value=new Date().toISOString().slice(0,10);
 }
 
-function renderDash(){
-  const today=new Date().toLocaleDateString('pt-BR');
-  const tr=histCache.filter(r=>r.data_registro===today);
-  // KPIs
-  const totalAves=Object.values(avesReais).reduce((a,b)=>a+(b||0),0);
-  const totalOvos=tr.reduce((a,r)=>a+(r.total_ovos||0),0);
-  const totalPentes=tr.reduce((a,r)=>a+(r.total_pentes||0),0);
-  const totalMortes=tr.reduce((a,r)=>a+(r.mortes||0),0);
-  const posturaMedia=totalAves>0?(totalOvos/totalAves*100).toFixed(1):'0';
-  const kv=(id,v)=>{const el=document.getElementById(id);if(el)el.textContent=v;};
-  kv('kpi-total-aves',totalAves.toLocaleString('pt-BR'));
-  kv('kpi-ovos-hoje',totalOvos.toLocaleString('pt-BR'));
-  kv('kpi-ovos-pentes',totalPentes+' pentes');
-  kv('kpi-mortes-hoje',totalMortes);
-  kv('kpi-postura-media',posturaMedia+'%');
-  // Postura bars (hoje)
-  const barsEl=document.getElementById('postura-bars');
-  if(barsEl){
-    barsEl.innerHTML=GALPOES.map(g=>{
-      const rec=tr.filter(r=>r.galpao_id===g.id);
-      const ov=rec.reduce((a,r)=>a+(r.total_ovos||0),0);
-      const av=avesReais[g.id]||g.cap;
-      const pct=av>0?(ov/av*100).toFixed(1):0;
-      const col=pct>=80?'var(--green)':pct>=60?'var(--amber)':'var(--red)';
-      return '<div style="margin-bottom:10px">'
-        +'<div style="display:flex;justify-content:space-between;font-size:12px;font-family:var(--mono);margin-bottom:4px">'
-        +'<span>'+g.nome+'</span><span style="font-weight:600;color:'+col+'">'+pct+'%</span></div>'
-        +'<div style="background:var(--border);border-radius:4px;height:8px"><div style="width:'+Math.min(100,pct)+'%;height:8px;border-radius:4px;background:'+col+'"></div></div>'
-        +'</div>';
-    }).join('');
-  }
-  // Aves por galpao - NUMBERS only (no chart)
-  const avesEl=document.getElementById('aves-por-galpao');
-  if(avesEl){
-    avesEl.innerHTML='<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px">'
-      +GALPOES.map(g=>{
-        const av=avesReais[g.id]||0;
-        const pct=av>0?Math.round(av/g.cap*100):0;
-        return '<div style="background:var(--bg);border-radius:10px;padding:12px;text-align:center">'
-          +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-bottom:4px">'+g.nome+'</div>'
-          +'<div style="font-size:22px;font-weight:700;font-family:var(--mono);color:var(--text)">'+av.toLocaleString('pt-BR')+'</div>'
-          +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+pct+'% da cap.</div>'
-          +'</div>';
-      }).join('')+'</div>';
-  }
-  atualizaSelectPeriodo();
-}
-
-
-function atualizaSelectPeriodo(){
-  const tipo=document.getElementById('dash-filter-tipo-periodo')?.value||'mes';
-  const sel=document.getElementById('dash-filter-periodo');
-  if(!sel)return;
-  const now=new Date();
-  sel.innerHTML='';
-  if(tipo==='mes'){
-    // Last 24 months
-    const meses=['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
-    for(let i=0;i<24;i++){
-      const d=new Date(now.getFullYear(),now.getMonth()-i,1);
-      const val=(d.getMonth()+1)+'-'+d.getFullYear();
-      const opt=document.createElement('option');
-      opt.value=val;opt.textContent=meses[d.getMonth()]+'/'+d.getFullYear();
-      if(i===0)opt.selected=true;
-      sel.appendChild(opt);
-    }
-  } else if(tipo==='ano'){
-    for(let y=now.getFullYear();y>=now.getFullYear()-5;y--){
-      const opt=document.createElement('option');
-      opt.value=y;opt.textContent=y;
-      if(y===now.getFullYear())opt.selected=true;
-      sel.appendChild(opt);
-    }
-  } else {
-    // lote - no period selector needed
-    const opt=document.createElement('option');opt.value='lote';opt.textContent='Todo o período';sel.appendChild(opt);
-  }
-  renderDashChart();   // (antes chamava a si mesma sem parar -> estouro de pilha e o gráfico nunca desenhava)
-}
-
-
-function renderDashChart(){
-  const canvas=document.getElementById('chart-postura');if(!canvas)return;
-  const loteFilter=document.getElementById('dash-filter-lote')?.value;
-  const periodoFilter=document.getElementById('dash-filter-periodo')?.value||'';
-  const now=new Date();
-  // Determine date range
-  let recs=[...histCache];
-  if(loteFilter){
-    const lid=parseInt(loteFilter);
-    const lote=lotesC.find(l=>l.id===lid);
-    recs=recs.filter(r=>r.lote_id===lid||(lote&&r.galpao_id===lote.galpao_id));
-    if(periodoFilter==='lote'&&lote&&lote.data_chegada){
-      const chegada=new Date(lote.data_chegada);
-      recs=recs.filter(r=>parseDateBR(r.data_registro)>=chegada);
-    }
-  }
-  const tipoPeriodo=document.getElementById('dash-filter-tipo-periodo')?.value||'mes';
-  if(tipoPeriodo==='mes'){
-    const [mesVal,anoVal]=(periodoFilter||'').split('-');
-    if(mesVal&&anoVal)recs=recs.filter(r=>{const d=parseDateBR(r.data_registro);return d.getMonth()===parseInt(mesVal)-1&&d.getFullYear()===parseInt(anoVal);});
-    else recs=recs.filter(r=>{const d=parseDateBR(r.data_registro);return d.getMonth()===now.getMonth()&&d.getFullYear()===now.getFullYear();});
-  } else if(tipoPeriodo==='ano'){
-    const anoVal=periodoFilter||now.getFullYear().toString();
-    recs=recs.filter(r=>parseDateBR(r.data_registro).getFullYear()===parseInt(anoVal));
-  }
-  // Group by date
-  const byDate={};
-  recs.forEach(r=>{
-    const k=r.data_registro;if(!byDate[k])byDate[k]={ovos:0,aves:0};
-    byDate[k].ovos+=(r.total_ovos||0);
-    byDate[k].aves+=(r.aves_restantes||r.aves_no_dia||avesReais[r.galpao_id]||0);
-  });
-  const dates=Object.keys(byDate).sort((a,b)=>parseDateBR(a)-parseDateBR(b));
-  const labels=dates.map(d=>d.slice(0,5));
-  const data=dates.map(d=>{const e=byDate[d];return e.aves>0?(e.ovos/e.aves*100).toFixed(1):0;});
-  if(window._dashChart)window._dashChart.destroy();
-  try{
-    window._dashChart=new Chart(canvas.getContext('2d'),{
-      type:'line',
-      data:{labels,datasets:[{label:'Postura %',data,borderColor:'#2D6A4F',backgroundColor:'rgba(45,106,79,.12)',tension:.3,fill:true,pointRadius:3}]},
-      options:{responsive:true,plugins:{legend:{display:false}},scales:{y:{min:0,max:100,ticks:{callback:v=>v+'%'}},x:{ticks:{maxTicksLimit:12}}}}
-    });
-  }catch(e){console.error('Chart error:',e);}
-}
 function renderChart(){
   const labels=[];const ds=GALPOES.map(g=>({label:g.nome,data:[],gid:g.id}));
   for(let i=6;i>=0;i--){const d=new Date();d.setDate(d.getDate()-i);const s=d.toLocaleDateString('pt-BR');labels.push(s.slice(0,5));GALPOES.forEach((g,gi)=>{const recs=histCache.filter(r=>r.data_registro===s&&r.galpao_id===g.id);ds[gi].data.push(parseFloat((recs.reduce((x,r)=>x+(r.total_ovos||0),0)/(avesReais[g.id]||1)*100).toFixed(1)));});}
@@ -2683,7 +2567,7 @@ function buildHistMensal(gid,recs){
   html+='<div id="print-header-'+gid+'" style="border:1.5px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:12px;font-family:var(--mono);font-size:12px">'
     +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 24px">'
     +'<div><span style="color:var(--muted)">Galpão:</span> <strong>'+(g?g.nome:gid)+'</strong></div>'
-    +'<div><span style="color:var(--muted)">Raça:</span> <strong>'+(lote?lote.raca||'—':'—')+'</strong></div>'
+    +'<div><span style="color:var(--muted)">Linhagem:</span> <strong>'+(lote?lote.raca||'—':'—')+'</strong></div>'
     +'<div><span style="color:var(--muted)">Lote:</span> <strong>'+(lote?lote.codigo||'—':'—')+'</strong></div>'
     +'<div><span style="color:var(--muted)">Qtd inicial:</span> <strong>'+(qtdInicial>0?qtdInicial.toLocaleString('pt-BR'):'—')+'</strong></div>'
     +'<div><span style="color:var(--muted)">Mês:</span> <strong>'+mesNome+'</strong></div>'
@@ -5405,7 +5289,7 @@ async function loadProdutos(){
 
 // ── SUBABAS: fonte ÚNICA (menu lateral e telas usam as mesmas listas; evita o menu ficar desatualizado) ──
 const MENU_SUBS={
-  postura:[['registrar','Registrar'],['historico','Histórico'],['galpoes','Galpões'],['dashboard','Estatísticas']],
+  postura:[['registrar','Registrar'],['historico','Histórico'],['galpoes','Galpões'],['linhagens','Linhagens'],['dashboard','Estatísticas']],
   producao:[['grota','Entreposto Grota'],['matriz','Entreposto Granja']],
   racao:[['registrar','Registrar'],['historico','Histórico'],['formula','Fórmula']],
   produtos:[['estoque','Estoque'],['compra','Compras'],['produto','Cadastro'],['lista','Lista'],['etiquetas','Etiquetas QR'],['retirar','Retirar (QR)']],
@@ -5583,6 +5467,10 @@ function renderInicio(){
     +'<div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Muda</div>'
     +'<div id="inicio-muda"></div>'
     +'</div>'
+    +'<div class="form-card" id="inicio-desempenho-card" style="margin-bottom:14px;display:none">'
+    +'<div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Desempenho dos lotes</div>'
+    +'<div id="inicio-desempenho"></div>'
+    +'</div>'
     +'<div class="form-card" style="margin-bottom:14px">'
     +'<div class="form-card-title"><span class="dot" style="background:var(--green-light)"></span>Preços de referência</div>'
     +'<div id="inicio-precos"><div class="history-empty">Carregando…</div></div>'
@@ -5601,6 +5489,7 @@ function renderInicio(){
     +'</div>';
   renderInicioTarefas();
   renderAlerts();
+  if(typeof renderInicioDesempenho==='function')renderInicioDesempenho();
   renderInicioPrecosRef();
   renderInicioPlantel();
   renderInicioEstoque();
@@ -5774,6 +5663,7 @@ function renderPosturaTab(sub){
   if(sub==='historico'){panel.innerHTML='<div id="historico-list"></div>';renderHist();}
   if(sub==='galpoes'){panel.innerHTML='<div id="galpoes-list-view"></div><div id="galpao-detail-view" style="display:none"></div>';renderGTab();}
   if(sub==='dashboard'){renderDashInto(panel);}
+  if(sub==='linhagens')renderLinhagens();
 }
 
 function renderRegistrar(panel){
@@ -5857,35 +5747,712 @@ function renderRegistrar(panel){
   addColeta();
 }
 
+// =============================================
+// LINHAGENS (cadastro das raças) + ficha técnica por semana + comparação da postura real × esperada
+// SQL: linhagens/linhagens_1_criar.sql (tabelas) e linhagens_2_vincular_lotes.sql (lotes antigos)
+// Ficha técnica: linhagem_padrao = 1 valor por (linhagem, indicador, semana de idade). Só a POSTURA é comparada por enquanto;
+// os demais indicadores (peso do ovo, massa, consumo, conversão) ficam gravados para as próximas etapas.
+// Semana de vida = semanas COMPLETAS desde o nascimento (mesma conta do card do lote). Edição: ADM ou nível 1.
+// =============================================
+let linhagensC=[],linhagemPadraoC=[],linhagemDocsC=[],_linhagensOk=null,_linhMapa=null;
+const LINH_GRUPOS=[
+  {id:'dia',rot:'Produção por ave/dia'},
+  {id:'aloj',rot:'Acumulados por ave alojada'},
+  {id:'corp',rot:'Peso corporal'},
+  {id:'class',rot:'Classificação dos ovos'}
+];
+const LINH_IND=[
+  {id:'postura',rot:'Postura (%)',curto:'Postura',dec:1,g:'dia'},
+  {id:'peso_ovo',rot:'Peso do ovo (g)',curto:'Peso do ovo',dec:1,g:'dia'},
+  {id:'massa_ovo',rot:'Massa de ovo por dia (g)',curto:'Massa de ovo',dec:1,g:'dia'},
+  {id:'consumo_racao',rot:'Consumo de ração (g/ave/dia)',curto:'Consumo',dec:0,g:'dia'},
+  {id:'conversao',rot:'Conversão de ração (kg/kg)',curto:'Conversão',dec:2,g:'dia'},
+  {id:'postura_alojada',rot:'Postura por ave alojada (%)',curto:'Postura alojada',dec:1,g:'aloj'},
+  {id:'ovos_acum',rot:'Ovos acumulados por ave alojada',curto:'Ovos/ave alojada',dec:1,g:'aloj'},
+  {id:'massa_acum',rot:'Massa de ovo acumulada (kg/ave alojada)',curto:'Massa acum. (kg)',dec:2,g:'aloj'},
+  {id:'consumo_acum',rot:'Consumo de ração acumulado (kg/ave alojada)',curto:'Consumo acum. (kg)',dec:1,g:'aloj'},
+  {id:'conversao_acum',rot:'Conversão acumulada (kg/kg)',curto:'Conversão acum.',dec:2,g:'aloj'},
+  {id:'viabilidade',rot:'Viabilidade (%)',curto:'Viabilidade',dec:1,g:'aloj'},
+  {id:'peso_corporal',rot:'Peso corporal (g)',curto:'Peso corporal',dec:0,g:'corp'},
+  {id:'class_p',rot:'Ovos pequenos, abaixo de 53 g (%)',curto:'Pequeno <53 g',dec:1,g:'class'},
+  {id:'class_m',rot:'Ovos médios, 53 a 63 g (%)',curto:'Médio 53–63 g',dec:1,g:'class'},
+  {id:'class_g',rot:'Ovos grandes, 63 a 73 g (%)',curto:'Grande 63–73 g',dec:1,g:'class'},
+  {id:'class_x',rot:'Ovos extra, acima de 73 g (%)',curto:'Extra >73 g',dec:1,g:'class'}
+];
+// indicadores carregados já na abertura do app (usados nas comparações); o resto da ficha é carregado ao abrir a linhagem
+const LINH_CORE=['postura','ovos_acum','viabilidade','consumo_racao'];
+// metas gerais da ficha (números soltos, guardados em linhagens.metas como [mínimo, máximo])
+const LINH_METAS=[
+  {k:'idade50',rot:'Idade a 50% de produção',un:'dias',dec:0},
+  {k:'pico',rot:'Pico de postura',un:'%',dec:1},
+  {k:'viab_recria',rot:'Viabilidade na recria',un:'%',dec:1},
+  {k:'viab_postura',rot:'Viabilidade no período de postura',un:'%',dec:1},
+  {k:'consumo_g',rot:'Consumo de ração na postura',un:'g/ave/dia',dec:0}
+];
+function _linhMetaTxt(metas,def){
+  const a=metas&&metas[def.k];if(!a||!a.length||a[0]==null)return null;
+  const lo=parseFloat(a[0]),hi=a.length>1&&a[1]!=null?parseFloat(a[1]):lo;
+  return (lo===hi?_linhF(lo,def.dec):_linhF(lo,def.dec)+'–'+_linhF(hi,def.dec))+' '+def.un;
+}
+let _linhCompletas=new Set();
+const _linhEhAdm=()=>!!(currentUser&&(currentUser.adm||currentUser.nivel===1));
+const _linhF=(v,d)=>(v==null||isNaN(v))?'—':parseFloat(v).toLocaleString('pt-BR',{minimumFractionDigits:d,maximumFractionDigits:d});
+const _linhPanel=()=>document.getElementById('postura-subpanel');
+
+async function carregarLinhagens(){
+  const [l,p,d]=await Promise.all([
+    supa.getAll('linhagens?order=nome.asc'),
+    supa.getAll('linhagem_padrao?indicador=in.('+LINH_CORE.join(',')+')&select=linhagem_id,indicador,semana,valor&order=semana.asc'),
+    supa.getAll('linhagem_documentos?select=id,linhagem_id,nome,obs,created_at&order=created_at.desc')]);
+  if(l===null||p===null||d===null){_linhagensOk=false;return false;}
+  linhagensC=l;linhagemPadraoC=p;linhagemDocsC=d;_linhMapa=null;_linhCompletas=new Set();_linhagensOk=true;return true;
+}
+// Carrega a ficha completa de UMA linhagem (todas as semanas e indicadores) ao abrir o detalhe — evita baixar milhares de linhas na abertura do app
+async function _linhCarregarCompleta(linId){
+  const k=String(linId);if(_linhCompletas.has(k))return true;
+  let r=await supa.getAll('linhagem_padrao?linhagem_id=eq.'+linId+'&select=linhagem_id,indicador,semana,valor,valor_min,valor_max&order=semana.asc');
+  if(r===null)r=await supa.getAll('linhagem_padrao?linhagem_id=eq.'+linId+'&select=linhagem_id,indicador,semana,valor&order=semana.asc');   // linhagens_4 ainda não rodado (sem faixa mín–máx)
+  if(r===null){toast('Não foi possível carregar a ficha técnica.',true);return false;}
+  linhagemPadraoC=linhagemPadraoC.filter(x=>!_eqId(x.linhagem_id,linId)).concat(r);_linhMapa=null;_linhCompletas.add(k);return true;
+}
+// valor esperado da ficha: _linhValor(linhagemId,'postura',semana)
+function _linhValor(linId,ind,sem){
+  if(!_linhMapa){_linhMapa={};linhagemPadraoC.forEach(x=>{(_linhMapa[x.linhagem_id+'|'+x.indicador]=_linhMapa[x.linhagem_id+'|'+x.indicador]||{})[x.semana]=parseFloat(x.valor);});}
+  const m=_linhMapa[linId+'|'+ind];const v=m?m[sem]:undefined;return v===undefined?null:v;
+}
+const _linhIndInfo=(linId,ind)=>{const m=linhagemPadraoC.filter(x=>_eqId(x.linhagem_id,linId)&&x.indicador===ind).map(x=>x.semana);return m.length?{n:m.length,de:Math.min(...m),ate:Math.max(...m)}:null;};
+const _linhLotes=lid=>lotesC.filter(l=>l.linhagem_id!=null&&_eqId(l.linhagem_id,lid));
+
+// ── Tela: Postura > Linhagens ──
+function renderLinhagens(){
+  const panel=_linhPanel();if(!panel)return;
+  if(_linhagensOk===null){
+    panel.innerHTML='<div style="text-align:center;padding:30px;color:var(--muted);font-size:13px">Carregando linhagens...</div>';
+    carregarLinhagens().then(()=>{if(window._posturaSubTab==='linhagens')renderLinhagens();});return;
+  }
+  if(_linhagensOk===false){
+    panel.innerHTML='<div class="form-card"><div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Linhagens indisponível</div>'
+      +'<div style="font-size:13px">Não consegui ler as tabelas. Se esta é a primeira vez, rode o SQL <b>linhagens_1_criar.sql</b> no Supabase e tente de novo.</div>'
+      +'<button type="button" class="submit-btn" style="margin-top:12px" id="li-retry">Tentar novamente</button></div>';
+    document.getElementById('li-retry').onclick=()=>{_linhagensOk=null;renderLinhagens();};return;
+  }
+  const sel=window._linhSel?linhagensC.find(x=>_eqId(x.id,window._linhSel)):null;
+  if(sel){_linhDetalhe(panel,sel);return;}
+  window._linhSel=null;
+  const adm=_linhEhAdm();
+  let h='<div style="font-size:12px;color:var(--muted);margin-bottom:10px">Cadastro das linhagens (raças) e da ficha técnica de cada uma, por semana de idade. O lote passa a escolher a linhagem daqui.</div>';
+  if(adm)h+='<button type="button" class="submit-btn" style="margin:0 0 12px" id="li-nova">+ Nova linhagem</button>';
+  if(!linhagensC.length)h+='<div class="history-empty">Nenhuma linhagem cadastrada ainda.</div>';
+  linhagensC.forEach(li=>{
+    const lt=_linhLotes(li.id),ativos=lt.filter(x=>x.status==='ativo').length;
+    const pi=_linhIndInfo(li.id,'postura');
+    const docs=linhagemDocsC.filter(d=>_eqId(d.linhagem_id,li.id)).length;
+    h+='<div class="history-item" style="cursor:pointer;margin-bottom:10px" data-li-id="'+li.id+'">'
+      +'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><div style="font-weight:700;font-size:15px">'+_acEsc(li.nome)+'</div>'
+      +'<div>'+(pi?_acBadge('Postura sem. '+pi.de+'–'+pi.ate,'var(--green)','var(--green-pale)'):_acBadge('Sem tabela de postura','var(--amber)','var(--amber-pale)'))+'</div></div>'
+      +'<div style="font-size:12px;color:var(--muted);margin-top:4px">'+[li.empresa?_acEsc(li.empresa):'',li.cor_ovo?'Ovo '+_acEsc(String(li.cor_ovo).toLowerCase()):''].filter(Boolean).join(' · ')+'</div>'
+      +'<div style="font-size:12px;font-family:var(--mono);color:var(--muted);margin-top:4px">'+lt.length+' lote(s)'+(ativos?' · '+ativos+' ativo(s)':'')+' · '+docs+' documento(s)</div></div>';
+  });
+  panel.innerHTML=h;
+  panel.querySelectorAll('[data-li-id]').forEach(el=>{el.onclick=()=>{window._linhSel=parseInt(el.dataset.liId);renderLinhagens();window.scrollTo(0,0);};});
+  const bn=document.getElementById('li-nova');if(bn)bn.onclick=()=>_linhEditar(null);
+}
+
+function _linhDetalhe(panel,li){
+  if(!_linhCompletas.has(String(li.id))){
+    panel.innerHTML='<div style="text-align:center;padding:30px;color:var(--muted);font-size:13px">Carregando a ficha técnica...</div>';
+    _linhCarregarCompleta(li.id).then(ok=>{if(!ok)_linhCompletas.add(String(li.id));if(window._posturaSubTab==='linhagens'&&window._linhSel!=null&&_eqId(window._linhSel,li.id))renderLinhagens();});
+    return;
+  }
+  const adm=_linhEhAdm(),lt=_linhLotes(li.id);
+  let h='<button type="button" class="g-btn" style="margin:0 0 10px;font-size:12px;padding:6px 12px" id="li-voltar">← Linhagens</button>';
+  h+='<div class="form-card"><div style="font-weight:700;font-size:17px">'+_acEsc(li.nome)+'</div>'
+    +'<div style="font-size:13px;color:var(--muted);margin:4px 0">'+[li.empresa?_acEsc(li.empresa):'',li.cor_ovo?'Ovo '+_acEsc(String(li.cor_ovo).toLowerCase()):''].filter(Boolean).join(' · ')+'</div>'
+    +(li.obs?'<div style="font-size:13px;margin:6px 0;white-space:pre-wrap">'+_acEsc(li.obs)+'</div>':'')
+    +'<div style="font-size:12px;font-family:var(--mono);color:var(--muted);margin-top:6px">Lotes: '+(lt.length?lt.map(x=>_acEsc(x.codigo||x.id)+(x.status==='ativo'?' (ativo)':'')).join(', '):'nenhum')+'</div>'
+    +(adm?'<div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="g-btn g-btn-edit" id="li-editar">Editar</button><button type="button" class="g-btn" style="background:var(--red-pale);color:var(--red)" id="li-excluir">Excluir</button></div>':'')+'</div>';
+  // ficha por semana (em seções)
+  const inds=LINH_IND.filter(i=>_linhIndInfo(li.id,i.id));
+  const grupos=LINH_GRUPOS.map(g=>({...g,inds:LINH_IND.filter(i=>i.g===g.id&&_linhIndInfo(li.id,i.id))})).filter(g=>g.inds.length);
+  const gSel=grupos.find(g=>g.id===window._linhGrupo)||grupos[0];
+  h+='<div class="form-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><div class="form-card-title" style="margin-bottom:0"><span class="dot" style="background:var(--blue)"></span>Ficha técnica por semana de idade</div>'
+    +(adm?'<div style="display:flex;gap:6px"><button type="button" class="g-btn g-btn-edit" id="li-importar">Importar tabela</button>'+(inds.length?'<button type="button" class="g-btn" style="background:var(--red-pale);color:var(--red)" id="li-apagar">Apagar tabela</button>':'')+'</div>':'')+'</div>';
+  if(!inds.length)h+='<div style="font-size:13px;color:var(--muted);padding:12px 0">Nenhuma tabela cadastrada.'+(adm?' Use "Importar tabela" e cole as colunas da ficha do fabricante (semana, postura, peso do ovo...).':'')+'</div>';
+  else{
+    const pi=_linhIndInfo(li.id,'postura');
+    h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 6px">'+grupos.map(g=>'<button type="button" class="g-btn" data-li-grp="'+g.id+'" style="'+(g===gSel?'background:var(--green);color:#fff':'')+'">'+g.rot+'</button>').join('')+'</div>';
+    h+='<div style="font-size:12px;color:var(--muted);margin:6px 0 8px">'+gSel.inds.map(i=>{const x=_linhIndInfo(li.id,i.id);return i.curto+' (sem. '+x.de+'–'+x.ate+')';}).join(' · ')+'</div>';
+    const sems=[...new Set(linhagemPadraoC.filter(x=>_eqId(x.linhagem_id,li.id)&&gSel.inds.some(i=>i.id===x.indicador)).map(x=>x.semana))].sort((a,b)=>a-b);
+    const cel=(i,sw)=>{
+      const v=_linhValor(li.id,i.id,sw);if(v==null)return '—';
+      const row=i.id==='peso_corporal'?linhagemPadraoC.find(x=>_eqId(x.linhagem_id,li.id)&&x.indicador===i.id&&x.semana===sw):null;
+      const mm=row&&row.valor_min!=null&&row.valor_max!=null?' <span style="color:var(--muted);font-size:10px">('+_linhF(row.valor_min,0)+'–'+_linhF(row.valor_max,0)+')</span>':'';
+      return _linhF(v,i.dec)+mm;
+    };
+    h+='<div style="max-height:380px;overflow:auto;border:1px solid var(--border);border-radius:10px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-family:var(--mono)"><thead><tr style="position:sticky;top:0;background:var(--card);text-align:right"><th style="padding:6px 8px;text-align:left">Sem.</th>'
+      +gSel.inds.map(i=>'<th style="padding:6px 8px">'+i.curto+'</th>').join('')+'</tr></thead><tbody>'
+      +sems.map(sw=>'<tr style="border-top:1px solid var(--border);text-align:right"><td style="padding:4px 8px;text-align:left;font-weight:600">'+sw+'</td>'+gSel.inds.map(i=>'<td style="padding:4px 8px">'+cel(i,sw)+'</td>').join('')+'</tr>').join('')
+      +'</tbody></table></div>';
+    if(!pi)h+='<div style="font-size:12px;color:var(--amber);margin-top:6px">⚠ Esta linhagem ainda não tem a tabela de postura — ela é a base da comparação em Estatísticas.</div>';
+    h+='<div style="font-size:11px;color:var(--muted);margin-top:6px">Semana da ficha: sem. N = dias de vida 7N−6 a 7N. "Acumulados por ave alojada" contam sobre as aves colocadas no início (já descontam a mortalidade).</div>';
+  }
+  h+='</div>';
+  // metas gerais
+  const metasTxt=LINH_METAS.map(d=>{const t=_linhMetaTxt(li.metas,d);return t?[d.rot,t]:null;}).filter(Boolean);
+  if(metasTxt.length)h+='<div class="form-card"><div class="form-card-title"><span class="dot" style="background:var(--amber)"></span>Metas gerais da ficha</div>'
+    +metasTxt.map(m=>'<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span style="color:var(--muted)">'+m[0]+'</span><span style="font-family:var(--mono);font-weight:600">'+m[1]+'</span></div>').join('')+'</div>';
+  // documentação
+  const docs=linhagemDocsC.filter(d=>_eqId(d.linhagem_id,li.id));
+  h+='<div class="form-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div class="form-card-title" style="margin-bottom:0"><span class="dot" style="background:var(--green)"></span>Documentação técnica</div>'
+    +(adm?'<button type="button" class="g-btn g-btn-edit" id="li-add-doc">+ Documento</button>':'')+'</div>';
+  if(!docs.length)h+='<div style="font-size:13px;color:var(--muted);padding:12px 0">Nenhum documento anexado.</div>';
+  docs.forEach(d=>{h+='<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px"><div><div>'+_acEsc(d.nome)+'</div>'
+    +(d.obs?'<div style="font-size:11px;color:var(--muted)">'+_acEsc(d.obs)+'</div>':'')+'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+(d.created_at?fmtD(d.created_at):'')+'</div></div>'
+    +'<div style="display:flex;gap:6px"><button type="button" class="g-btn g-btn-edit" data-li-baixar="'+d.id+'">Abrir</button>'+(adm?'<button type="button" class="g-btn" style="background:var(--red-pale);color:var(--red)" data-li-deldoc="'+d.id+'">×</button>':'')+'</div></div>';});
+  h+='</div>';
+  panel.innerHTML=h;
+  const on=(id,fn)=>{const el=document.getElementById(id);if(el)el.onclick=fn;};
+  on('li-voltar',()=>{window._linhSel=null;renderLinhagens();});on('li-editar',()=>_linhEditar(li));on('li-excluir',()=>_linhExcluir(li));
+  panel.querySelectorAll('[data-li-grp]').forEach(b=>{b.onclick=()=>{window._linhGrupo=b.dataset.liGrp;_linhDetalhe(panel,li);};});
+  on('li-importar',()=>_linhImportar(li));on('li-apagar',()=>_linhApagarTabela(li));on('li-add-doc',()=>_linhAddDoc(li));
+  panel.querySelectorAll('[data-li-baixar]').forEach(b=>{b.onclick=()=>_linhAbrirDoc(parseInt(b.dataset.liBaixar),b);});
+  panel.querySelectorAll('[data-li-deldoc]').forEach(b=>{b.onclick=()=>_linhDelDoc(parseInt(b.dataset.liDeldoc));});
+}
+
+function _linhLerMetas(m){
+  const o={};let erro=false;
+  LINH_METAS.forEach(d=>{
+    const a=m.q('#li-m-'+d.k+'-a').value.trim(),b=m.q('#li-m-'+d.k+'-b').value.trim();
+    if(!a&&!b)return;
+    const x=a?_acNum(a):NaN,y=b?_acNum(b):x;
+    if(isNaN(x)||isNaN(y)||x<0||y<0){erro=true;return;}
+    o[d.k]=[Math.min(x,y),Math.max(x,y)];
+  });
+  return erro?null:o;
+}
+const _linhMetasIgual=(a,b)=>LINH_METAS.every(d=>JSON.stringify((a&&a[d.k])||null)===JSON.stringify((b&&b[d.k])||null));
+async function _linhSalvarMetas(id,metas){
+  const v=Object.keys(metas).length?metas:null;
+  const r=await _acPatch('linhagens?id=eq.'+id,{metas:v});
+  if(!r||!r.length){toast('Linhagem salva, mas as metas NÃO foram gravadas (rode o SQL linhagens_4_ficha_completa.sql).',true);return false;}
+  linhagensC=linhagensC.map(x=>_eqId(x.id,id)?{...x,metas:v}:x);return true;
+}
+function _linhEditar(li){
+  if(!_linhEhAdm()){toast('Só o ADM ou nível 1 pode editar linhagens.',true);return;}
+  const m=_acModal(li?'Editar linhagem':'Nova linhagem',
+    _acCampo('Linhagem (nome)','<input class="field-input" id="li-f-nome" placeholder="Ex.: Hisex White" value="'+(li?_acEsc(li.nome):'')+'">')
+    +_acCampo('Empresa / fabricante (opcional)','<input class="field-input" id="li-f-emp" value="'+(li?_acEsc(li.empresa||''):'')+'">')
+    +_acCampo('Cor do ovo','<select class="field-input" id="li-f-cor">'+['','Branco','Marrom'].map(c=>'<option value="'+c+'"'+((li&&(li.cor_ovo||'')===c)?' selected':'')+'>'+(c||'Não informada')+'</option>').join('')+'</select>')
+    +_acCampo('Observações (opcional)','<textarea class="field-input" id="li-f-obs" rows="3">'+(li?_acEsc(li.obs||''):'')+'</textarea>')
+    +'<div class="field-label" style="margin-top:8px">Metas gerais da ficha (opcional) — mínimo e máximo; deixe o máximo vazio se for um valor só</div>'
+    +LINH_METAS.map(d=>{const a=li&&li.metas&&li.metas[d.k]||[];return '<div style="display:flex;gap:6px;align-items:center;margin-bottom:4px"><div style="flex:1;font-size:12px">'+d.rot+' ('+d.un+')</div>'
+      +'<input class="field-input" style="width:78px" inputmode="decimal" id="li-m-'+d.k+'-a" value="'+(a[0]!=null?String(a[0]).replace('.',','):'')+'">'
+      +'<input class="field-input" style="width:78px" inputmode="decimal" id="li-m-'+d.k+'-b" value="'+(a[1]!=null&&a[1]!==a[0]?String(a[1]).replace('.',','):'')+'"></div>';}).join('')
+    +(li&&_linhLotes(li.id).length?'<div style="font-size:12px;color:var(--muted)">Se mudar o nome, o texto da linhagem nos '+_linhLotes(li.id).length+' lote(s) vinculado(s) é atualizado junto.</div>':'')
+    +_acBtns({ok:'Salvar'}));
+  m.q('[data-ac="cancelar"]').onclick=m.fechar;
+  m.q('[data-ac="ok"]').onclick=async function(){
+    const btn=this,nome=m.q('#li-f-nome').value.trim(),emp=m.q('#li-f-emp').value.trim(),cor=m.q('#li-f-cor').value,obs=m.q('#li-f-obs').value.trim();
+    if(!nome){toast('Informe o nome da linhagem',true);return;}
+    if(linhagensC.some(x=>x.nome.trim().toLowerCase()===nome.toLowerCase()&&!(li&&_eqId(x.id,li.id)))){toast('Já existe uma linhagem com este nome.',true);return;}
+    const metas=_linhLerMetas(m);if(metas===null){toast('Metas: use apenas números (ex.: 97,0).',true);return;}
+    const corpo={nome,empresa:emp||null,cor_ovo:cor||null,obs:obs||null};
+    btn.disabled=true;btn.textContent='Salvando...';
+    if(!li){
+      const r=await supa.post('linhagens',corpo);
+      if(!r||!r[0]){toast('Não foi possível criar a linhagem. Nada foi alterado.',true);btn.disabled=false;btn.textContent='Salvar';return;}
+      linhagensC.push(r[0]);linhagensC.sort((a,b)=>a.nome.localeCompare(b.nome));window._linhSel=r[0].id;
+      if(Object.keys(metas).length)await _linhSalvarMetas(r[0].id,metas);
+      m.fechar();toast('Linhagem criada');renderLinhagens();return;
+    }
+    const r=await _acPatch('linhagens?id=eq.'+li.id,corpo);
+    if(!r||!r.length){toast('Não foi possível salvar. Nada foi alterado.',true);btn.disabled=false;btn.textContent='Salvar';return;}
+    linhagensC=linhagensC.map(x=>_eqId(x.id,li.id)?{...x,...corpo}:x);
+    if(!_linhMetasIgual(metas,li.metas))await _linhSalvarMetas(li.id,metas);
+    let aviso='';
+    if(nome!==li.nome&&_linhLotes(li.id).length){
+      const rl=await _acPatch('lotes?linhagem_id=eq.'+li.id,{raca:nome});
+      if(rl===null)aviso=' Atenção: o texto da linhagem nos lotes NÃO foi atualizado.';
+      else lotesC=lotesC.map(l=>(l.linhagem_id!=null&&_eqId(l.linhagem_id,li.id))?{...l,raca:nome}:l);
+    }
+    linhagensC.sort((a,b)=>a.nome.localeCompare(b.nome));m.fechar();toast('Linhagem salva.'+aviso,!!aviso);renderLinhagens();
+  };
+}
+async function _linhExcluir(li){
+  if(!_linhEhAdm())return;
+  const n=_linhLotes(li.id).length;
+  if(n){toast('Esta linhagem está em '+n+' lote(s). Troque a linhagem desses lotes antes de excluir.',true);return;}
+  if(!confirm('Excluir a linhagem "'+li.nome+'" com a ficha técnica e os documentos? Isto não pode ser desfeito.'))return;
+  for(const t of ['linhagem_padrao','linhagem_documentos']){
+    const r=await supa.query('DELETE',t+'?linhagem_id=eq.'+li.id,null,{'Prefer':'return=representation'});
+    if(r===null){toast('Não foi possível excluir. Nada além do que já foi apagado foi alterado.',true);return;}
+  }
+  const r=await supa.query('DELETE','linhagens?id=eq.'+li.id,null,{'Prefer':'return=representation'});
+  if(!r||!r.length){toast('Não foi possível excluir a linhagem.',true);return;}
+  linhagensC=linhagensC.filter(x=>!_eqId(x.id,li.id));linhagemPadraoC=linhagemPadraoC.filter(x=>!_eqId(x.linhagem_id,li.id));linhagemDocsC=linhagemDocsC.filter(x=>!_eqId(x.linhagem_id,li.id));_linhMapa=null;
+  window._linhSel=null;toast('Linhagem excluída');renderLinhagens();
+}
+async function _linhApagarTabela(li){
+  if(!_linhEhAdm())return;
+  if(!confirm('Apagar TODA a ficha técnica de "'+li.nome+'" (todas as semanas e indicadores)? Você poderá importar de novo.'))return;
+  const r=await supa.query('DELETE','linhagem_padrao?linhagem_id=eq.'+li.id,null,{'Prefer':'return=representation'});
+  if(r===null){toast('Não foi possível apagar a tabela. Nada foi alterado.',true);return;}
+  linhagemPadraoC=linhagemPadraoC.filter(x=>!_eqId(x.linhagem_id,li.id));_linhMapa=null;toast('Tabela apagada');renderLinhagens();
+}
+
+// ── Importar a tabela colando da planilha/PDF ──
+function _linhParse(txt){
+  const linhas=[];let ncol=0,ign=0;
+  String(txt||'').split(/\r?\n/).forEach(ln=>{
+    ln=ln.trim();if(!ln)return;
+    const partes=ln.split(/[\t;]+|\s+/).filter(x=>x!=='');
+    const nums=partes.map(p=>_acNum(p.replace('%','')));
+    if(!partes.length||nums.some(n=>isNaN(n))){ign++;return;}
+    linhas.push(nums);ncol=Math.max(ncol,nums.length);
+  });
+  return {linhas,ncol,ign};
+}
+function _linhImportar(li){
+  if(!_linhEhAdm()){toast('Só o ADM ou nível 1 pode importar a tabela.',true);return;}
+  const ordem=['semana','postura','peso_ovo','massa_ovo','consumo_racao','conversao'];
+  const opts=[['semana','Semana'],...LINH_IND.map(i=>[i.id,i.curto]),['ignorar','Ignorar']];
+  const m=_acModal('Importar tabela — '+_acEsc(li.nome),
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Cole as linhas da tabela do fabricante: uma semana por linha, valores separados por tab, espaço ou ponto e vírgula (vírgula decimal ok). Cabeçalhos são ignorados. Você pode importar em partes (ex.: semanas 18–59 e depois 60–100). Semanas já existentes são <b>substituídas</b>.</div>'
+    +'<textarea class="field-input" id="li-i-txt" rows="8" style="font-family:var(--mono);font-size:12px" placeholder="18  5,0  40,8  2,0  78  38,43&#10;19  12,0  43,2  5,2  84  16,19"></textarea>'
+    +'<div id="li-i-map" style="margin-top:8px"></div><div id="li-i-prev" style="font-size:12px;margin-top:8px"></div>'+_acBtns({ok:'Importar'}));
+  const okBtn=m.q('[data-ac="ok"]');okBtn.disabled=true;
+  let est=null;
+  const analisa=()=>{
+    const p=_linhParse(m.q('#li-i-txt').value);
+    const mapEl=m.q('#li-i-map'),prev=m.q('#li-i-prev');
+    if(!p.linhas.length){mapEl.innerHTML='';prev.innerHTML='';okBtn.disabled=true;est=null;return;}
+    const antigo=[...m.box.querySelectorAll('[data-li-col]')].map(s=>s.value);
+    mapEl.innerHTML='<div class="field-label">Significado de cada coluna (da esquerda para a direita)</div><div style="display:flex;gap:6px;flex-wrap:wrap">'
+      +Array.from({length:Math.min(p.ncol,8)},(_,k)=>{const v=antigo[k]||ordem[k]||'ignorar';return '<select class="field-input" data-li-col="'+k+'" style="flex:1 1 90px;min-width:90px">'+opts.map(o=>'<option value="'+o[0]+'"'+(o[0]===v?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>';}).join('')+'</div>';
+    m.box.querySelectorAll('[data-li-col]').forEach(s=>{s.onchange=valida;});
+    valida();
+  };
+  const valida=()=>{
+    const p=_linhParse(m.q('#li-i-txt').value),prev=m.q('#li-i-prev');
+    const cols=[...m.box.querySelectorAll('[data-li-col]')].map(s=>s.value);
+    const iSem=cols.indexOf('semana'),erros=[];
+    if(cols.filter(c=>c==='semana').length!==1)erros.push('Escolha exatamente uma coluna "Semana".');
+    const usados=cols.filter(c=>c!=='semana'&&c!=='ignorar');
+    if(new Set(usados).size!==usados.length)erros.push('Há dois indicadores iguais nas colunas.');
+    if(!usados.length)erros.push('Escolha ao menos um indicador (ex.: Postura).');
+    const mapa=new Map();let ruins=0;
+    if(!erros.length)p.linhas.forEach(l=>{
+      const sem=l[iSem];if(!(Number.isInteger(sem)&&sem>=1&&sem<=200)){ruins++;return;}
+      const reg={};let ok=true;
+      cols.forEach((c,k)=>{if(c==='semana'||c==='ignorar')return;const v=l[k];if(v==null||isNaN(v)||v<0||(c==='postura'&&v>100)){ok=false;return;}reg[c]=v;});
+      if(!ok||!Object.keys(reg).length){ruins++;return;}
+      mapa.set(sem,{...(mapa.get(sem)||{}),...reg});
+    });
+    est=null;
+    if(!erros.length&&!mapa.size)erros.push('Nenhuma linha válida encontrada.');
+    if(erros.length){prev.innerHTML='<span style="color:var(--red)">'+erros.join(' ')+'</span>';okBtn.disabled=true;return;}
+    const sems=[...mapa.keys()].sort((a,b)=>a-b);
+    est={mapa,usados};
+    prev.innerHTML='<b>'+mapa.size+'</b> semana(s) ('+sems[0]+' a '+sems[sems.length-1]+') · indicadores: '+usados.map(u=>LINH_IND.find(i=>i.id===u).curto).join(', ')
+      +(ruins||p.ign?'<div style="color:var(--amber);margin-top:4px">'+(ruins?ruins+' linha(s) com valor inválido ignorada(s). ':'')+(p.ign?p.ign+' linha(s) de texto/cabeçalho ignorada(s).':'')+'</div>':'');
+    okBtn.disabled=false;
+  };
+  m.q('#li-i-txt').oninput=analisa;
+  m.q('[data-ac="cancelar"]').onclick=m.fechar;
+  okBtn.onclick=async function(){
+    if(!est)return;
+    const btn=this;btn.disabled=true;btn.textContent='Importando...';
+    const rows=[];est.mapa.forEach((reg,sem)=>{Object.keys(reg).forEach(ind=>rows.push({linhagem_id:li.id,indicador:ind,semana:sem,valor:reg[ind]}));});
+    for(let k=0;k<rows.length;k+=300){
+      const r=await supa.query('POST','linhagem_padrao?on_conflict=linhagem_id,indicador,semana',rows.slice(k,k+300),{'Prefer':'resolution=merge-duplicates,return=minimal'});
+      if(r===null){toast('Falha ao gravar a tabela (parte dos dados pode ter sido gravada). Importe de novo para completar.',true);btn.disabled=false;btn.textContent='Importar';
+        await carregarLinhagens();if(window._posturaSubTab==='linhagens')renderLinhagens();return;}
+    }
+    const chaves=new Set(rows.map(x=>x.indicador+'|'+x.semana));
+    linhagemPadraoC=linhagemPadraoC.filter(x=>!(_eqId(x.linhagem_id,li.id)&&chaves.has(x.indicador+'|'+x.semana))).concat(rows);_linhMapa=null;
+    m.fechar();toast('Tabela importada: '+est.mapa.size+' semana(s).');renderLinhagens();
+  };
+}
+
+// ── Documentação técnica ──
+function _linhAddDoc(li){
+  if(!_linhEhAdm())return;
+  const m=_acModal('Adicionar documento — '+_acEsc(li.nome),
+    _acCampo('Arquivo (PDF ou imagem, até 5 MB)','<input class="field-input" type="file" id="li-d-file" accept=".pdf,image/*">')
+    +_acCampo('ou link (opcional)','<input class="field-input" id="li-d-url" placeholder="https://...">')
+    +_acCampo('Nome','<input class="field-input" id="li-d-nome" placeholder="Ex.: Manual de manejo Hisex White 2024">')
+    +_acCampo('Observação (opcional)','<input class="field-input" id="li-d-obs">')+_acBtns({ok:'Salvar'}));
+  m.q('#li-d-file').onchange=function(){const f=this.files[0];if(f&&!m.q('#li-d-nome').value)m.q('#li-d-nome').value=f.name;};
+  m.q('[data-ac="cancelar"]').onclick=m.fechar;
+  m.q('[data-ac="ok"]').onclick=async function(){
+    const btn=this,f=m.q('#li-d-file').files[0];let url=m.q('#li-d-url').value.trim();const nome=m.q('#li-d-nome').value.trim(),obs=m.q('#li-d-obs').value.trim();
+    if(!nome){toast('Informe o nome do documento',true);return;}
+    if(!f&&!url){toast('Selecione um arquivo ou informe um link',true);return;}
+    if(f){
+      if(f.size>5*1024*1024){toast('Arquivo muito grande (máximo 5 MB)',true);return;}
+      url=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f);}).catch(()=>null);
+      if(!url){toast('Não foi possível ler o arquivo',true);return;}
+    }
+    btn.disabled=true;btn.textContent='Salvando...';
+    const r=await supa.post('linhagem_documentos',{linhagem_id:li.id,nome,url,obs:obs||null});
+    if(!r||!r[0]){toast('Não foi possível salvar o documento. Nada foi alterado.',true);btn.disabled=false;btn.textContent='Salvar';return;}
+    linhagemDocsC.unshift({id:r[0].id,linhagem_id:li.id,nome,obs:obs||null,created_at:r[0].created_at});
+    m.fechar();toast('Documento adicionado');renderLinhagens();
+  };
+}
+async function _linhAbrirDoc(id,btn){
+  const t=btn.textContent;btn.disabled=true;btn.textContent='...';
+  const r=await supa.get('linhagem_documentos?id=eq.'+id+'&select=url,nome');
+  btn.disabled=false;btn.textContent=t;
+  if(!r||!r[0]||!r[0].url){toast('Documento sem arquivo ou link',true);return;}
+  const url=r[0].url;
+  if(url.startsWith('data:')){const a=document.createElement('a');a.href=url;a.download=r[0].nome||'documento';document.body.appendChild(a);a.click();a.remove();}
+  else window.open(url,'_blank');
+}
+async function _linhDelDoc(id){
+  if(!_linhEhAdm())return;
+  if(!confirm('Remover este documento?'))return;
+  const r=await supa.query('DELETE','linhagem_documentos?id=eq.'+id,null,{'Prefer':'return=representation'});
+  if(!r||!r.length){toast('Não foi possível remover o documento.',true);return;}
+  linhagemDocsC=linhagemDocsC.filter(d=>!_eqId(d.id,id));renderLinhagens();
+}
+
+// ── Seleção da linhagem no cadastro/edição do lote ──
+const _linhUsa=()=>_linhagensOk===true&&linhagensC.length>0;
+function _linhOpcoesHtml(selId){return '<option value="">Selecione a linhagem...</option>'+linhagensC.map(l=>'<option value="'+l.id+'"'+((selId!=null&&_eqId(l.id,selId))?' selected':'')+'>'+_acEsc(l.nome)+'</option>').join('');}
+function _loteLinhagemModal(lote){
+  const sel=document.getElementById('lote-linhagem'),inp=document.getElementById('lote-raca'),hint=document.getElementById('lote-linhagem-hint');
+  if(!sel||!inp)return;
+  const usa=_linhUsa();
+  sel.style.display=usa?'':'none';inp.style.display=usa?'none':'';
+  if(usa)sel.innerHTML=_linhOpcoesHtml(lote?lote.linhagem_id:null);
+  if(hint)hint.textContent=usa?((lote&&lote.linhagem_id==null&&lote.raca)?'Texto atual deste lote: "'+lote.raca+'". Escolha a linhagem correspondente.':''):(_linhagensOk?'Nenhuma linhagem cadastrada. Cadastre em Postura > Linhagens.':'');
+}
+// lê o que foi escolhido: {ok,raca,linhagem_id|undefined}
+function _linhLer(selId,inpId){
+  const sel=document.getElementById(selId),inp=document.getElementById(inpId);
+  if(sel&&sel.style.display!=='none'){
+    const lin=linhagensC.find(x=>_eqId(x.id,sel.value));
+    if(!lin)return {ok:false};
+    return {ok:true,raca:lin.nome,linhagem_id:lin.id};
+  }
+  const raca=(inp?inp.value:'').trim();return raca?{ok:true,raca}:{ok:false};
+}
+
+// ── Comparação: lote real × ficha técnica (Postura > Estatísticas) ──
+// Semana da ficha: sem. N = dias de vida 7(N-1)+1 .. 7N (a sem. 1 inclui o dia 0). Ex.: sem. 21 = dias 141 a 147
+// (confere com a "idade a 50% = 142 dias" da Hisex). Não é igual a "semanas completas" (calcSem), que ficaria 1 semana atrás.
+const _linhSemFicha=d=>Math.max(1,Math.ceil(d/7));
+// Postura real da semana = média da taxa_postura dos dias COM registro. Exclui saídas para abate (sem coleta), registros sem aves
+// e os dias a partir do início da muda. Semana com menos de 7 dias leva *.
+// Acumulados (ovos por ave alojada, viabilidade): contam desde a chegada até o dia anterior ao início da muda OU da 1ª saída
+// para abate (o que vier primeiro); dias sem registro entre o 1º e o último dia são contados e sinalizados (*).
+// Consumo diário de ração ESTIMADO de um lote (kg/dia): peso de cada fabricação ÷ dias até a próxima fabricação do mesmo galpão (mesma regra do Centro de Custo).
+// Depois da última fabricação usa o intervalo anterior (est=true). Antes da 1ª fabricação, ou com menos de 2 fabricações, não há estimativa (null).
+function _racaoConsumoFn(lote){
+  const m=new Map();
+  racaoCache.forEach(r=>{
+    if(r.galpao_destino_id!==lote.galpao_id||r.tipo!=='Postura'||!r.data_fabricacao)return;
+    if(r.lote_id!=null&&!_eqId(r.lote_id,lote.id))return;
+    const kg=parseFloat(r.peso_total_kg)||0;if(kg<=0)return;
+    const d=String(r.data_fabricacao).slice(0,10);m.set(d,(m.get(d)||0)+kg);
+  });
+  const fabs=[...m.entries()].map(([d,kg])=>({d,kg})).sort((a,b)=>a.d<b.d?-1:1);
+  if(fabs.length<2)return null;
+  return iso=>{
+    if(iso<fabs[0].d)return null;
+    let i=0;while(i+1<fabs.length&&fabs[i+1].d<=iso)i++;
+    if(i<fabs.length-1){const n=_mDiff(fabs[i].d,fabs[i+1].d);return n>0?{kg:fabs[i].kg/n,est:false}:null;}
+    const n=_mDiff(fabs[i-1].d,fabs[i].d);return n>0?{kg:fabs[i].kg/n,est:true}:null;
+  };
+}
+function linhagemSemanasLote(lote){
+  const out={lote,linhagem:null,semanas:[],corte:null,corteAcum:null,avesIni:0,ultimoDiaAcum:null,pico:null,idade50:null,idade50JaAcima:false,aviso:null};
+  if(!lote.nascimento){out.aviso='O lote não tem data de nascimento. Preencha em Galpões > lote > Editar.';return out;}
+  out.linhagem=lote.linhagem_id!=null?linhagensC.find(x=>_eqId(x.id,lote.linhagem_id))||null:null;
+  const nasc=String(lote.nascimento).slice(0,10);
+  const mu=mudasC.filter(m=>_eqId(m.lote_id,lote.id)&&m.data_inicio&&(m.status==='andamento'||m.status==='concluida')).map(m=>String(m.data_inicio).slice(0,10)).sort();
+  out.corte=mu.length?mu[0]:null;
+  out.avesIni=parseFloat(lote.aves_iniciais)||0;
+  const ini=String(lote.data_chegada||lote.nascimento).slice(0,10),fim=lote.data_encerramento?String(lote.data_encerramento).slice(0,10):'9999-12-31';
+  const porDia=new Map();let abate=null;
+  histCache.forEach(r=>{
+    if(r.galpao_id!==lote.galpao_id)return;
+    const pt=String(r.data_registro||'').split('/');if(pt.length!==3)return;
+    const iso=pt[2]+'-'+pt[1].padStart(2,'0')+'-'+pt[0].padStart(2,'0');
+    if(r.lote_id!=null){if(!_eqId(r.lote_id,lote.id))return;}else if(iso<ini||iso>fim)return;   // registro antigo sem lote: só dentro do período do lote
+    const ovos=parseFloat(r.total_ovos)||0,aves=parseFloat(r.aves_no_dia)||0,ab=parseFloat(r.saida_abate)||0;
+    if(ab>0&&(abate===null||iso<abate))abate=iso;
+    if(out.corte&&iso>=out.corte)return;
+    if(aves<=0)return;
+    if(ab>0&&ovos===0)return;   // registro de saída para abate: não é dia de coleta
+    let taxa=parseFloat(r.taxa_postura);if(isNaN(taxa))taxa=ovos/aves*100;
+    if(!porDia.has(iso))porDia.set(iso,{taxa,ovos,aves,mortes:parseFloat(r.mortes)||0});   // 1 registro por dia
+  });
+  const cortes=[out.corte,abate].filter(Boolean).sort();out.corteAcum=cortes.length?cortes[0]:null;
+  const ag=new Map(),ac=new Map(),cs=new Map(),cf=_racaoConsumoFn(lote);
+  porDia.forEach((v,iso)=>{
+    const d=_mDiff(nasc,iso);if(d<0)return;const s=_linhSemFicha(d);
+    const a=ag.get(s)||{soma:0,n:0};a.soma+=v.taxa;a.n++;ag.set(s,a);
+    if(cf){const c=cf(iso);if(c){const q=cs.get(s)||{kg:0,aves:0,n:0,est:false};q.kg+=c.kg;q.aves+=v.aves;q.n++;if(c.est)q.est=true;cs.set(s,q);}}
+    if(!out.corteAcum||iso<out.corteAcum){const b=ac.get(s)||{ovos:0,mortes:0};b.ovos+=v.ovos;b.mortes+=v.mortes;ac.set(s,b);}
+  });
+  if(!ag.size)return out;
+  // dias sem registro (entre o 1º e o último dia com registro dentro do período dos acumulados)
+  const elig=[...porDia.keys()].filter(iso=>(!out.corteAcum||iso<out.corteAcum)&&_mDiff(nasc,iso)>=0).sort();
+  const falta=new Map();let L=null;
+  if(elig.length){
+    const has=new Set(elig);L=elig[elig.length-1];out.ultimoDiaAcum=L;
+    for(let iso=elig[0];iso<=L;iso=_mAdd(iso,1)){if(!has.has(iso)){const s=_linhSemFicha(_mDiff(nasc,iso));falta.set(s,(falta.get(s)||0)+1);}}
+  }
+  const ks=[...ag.keys()],de=Math.min(...ks),ate=Math.max(...ks);
+  const semL=L?_linhSemFicha(_mDiff(nasc,L)):null;
+  const lid=out.linhagem?out.linhagem.id:null;
+  const esp=(ind,s)=>lid!=null?_linhValor(lid,ind,s):null;
+  let oAc=0,mAc=0,fAc=0;
+  for(let s=de;s<=ate;s++){
+    const a=ag.get(s),b=ac.get(s),real=a?a.soma/a.n:null;
+    const w={sem:s,dias:a?a.n:0,real,esp:esp('postura',s),incompleto:!a||a.n<7};
+    w.dif=(real!=null&&w.esp!=null)?real-w.esp:null;
+    // consumo de ração (g/ave/dia, estimado pelas fabricações) × ficha (semanal; sem ficha semanal, faixa geral das metas)
+    const q=cs.get(s);w.cons=q&&q.aves>0?q.kg/q.aves*1000:null;w.consDias=q?q.n:0;w.consEst=q?q.est:false;
+    w.consEsp=esp('consumo_racao',s);w.consFaixa=null;
+    const fx=(w.consEsp==null&&out.linhagem&&out.linhagem.metas&&out.linhagem.metas.consumo_g)||null;
+    if(fx&&fx.length===2&&s>=18)w.consFaixa=[parseFloat(fx[0]),parseFloat(fx[1])];
+    w.consDif=null;
+    if(w.cons!=null){
+      if(w.consEsp!=null)w.consDif=w.cons-w.consEsp;
+      else if(w.consFaixa)w.consDif=w.cons<w.consFaixa[0]?w.cons-w.consFaixa[0]:w.cons>w.consFaixa[1]?w.cons-w.consFaixa[1]:0;
+    }
+    if(b){oAc+=b.ovos;mAc+=b.mortes;}
+    fAc+=falta.get(s)||0;
+    if(semL!=null&&s<=semL&&out.avesIni>0){
+      w.acum=true;w.falta=fAc;w.ovosAj=oAc/out.avesIni;w.viab=(1-mAc/out.avesIni)*100;
+      let fr=1;
+      if(s===semL){const ini7=s===1?nasc:_mAdd(nasc,7*(s-1)+1);fr=Math.min(1,(_mDiff(ini7,L)+1)/7);}
+      w.parcial=fr<1;   // última semana ainda em andamento: a ficha é comparada proporcionalmente aos dias decorridos
+      let eO=esp('ovos_acum',s),eV=esp('viabilidade',s);
+      if(eO!=null&&fr<1){const p=esp('ovos_acum',s-1);const p0=p!=null?p:0;eO=p0+(eO-p0)*fr;}
+      if(eV!=null&&fr<1){const p=esp('viabilidade',s-1);if(p!=null)eV=p+(eV-p)*fr;}
+      w.ovosAjEsp=eO;w.viabEsp=eV;
+      w.ovosAjDif=eO!=null?w.ovosAj-eO:null;w.viabDif=eV!=null?w.viab-eV:null;
+    }else w.acum=false;
+    out.semanas.push(w);
+  }
+  // pico de postura (só semanas completas) e idade a 50% (1º dia com média móvel de 7 dias ≥ 50%)
+  const comp=out.semanas.filter(w=>w.dias>=7&&w.real!=null);
+  if(comp.length){const m=comp.reduce((x,y)=>y.real>x.real?y:x);out.pico={sem:m.sem,valor:m.real};}
+  const lst=[...porDia.entries()].map(([iso,v])=>[iso,v.taxa]).sort((x,y)=>x[0]<y[0]?-1:1);
+  let primeiro=true;
+  for(let i=0;i<lst.length;i++){
+    const iso=lst[i][0];let soma=0,n=0;
+    for(let j=i;j>=0&&_mDiff(lst[j][0],iso)<=6;j--){soma+=lst[j][1];n++;}
+    if(n<5)continue;
+    const m7=soma/n;
+    if(primeiro){primeiro=false;if(m7>=50){out.idade50JaAcima=true;break;}}
+    if(m7>=50){out.idade50=_mDiff(nasc,iso);break;}
+  }
+  return out;
+}
+
+const CMP_IND={
+  postura:{rot:'Postura',un:'%',dec:1,real:'real',esp:'esp',dif:'dif',dun:'pp',ymin:0,ymax:100,ficha:'postura'},
+  viab:{rot:'Viabilidade',un:'%',dec:2,real:'viab',esp:'viabEsp',dif:'viabDif',dun:'pp',ymin:85,ymax:100,ficha:'viabilidade'},
+  ovos:{rot:'Ovos por ave alojada',un:'',dec:1,real:'ovosAj',esp:'ovosAjEsp',dif:'ovosAjDif',dun:'ovos',ymin:0,ymax:null,ficha:'ovos_acum'},
+  cons:{rot:'Consumo de ração',un:' g',cun:'g/ave/dia',dec:1,real:'cons',esp:'consEsp',dif:'consDif',dun:'g',ymin:0,ymax:null,ficha:'consumo_racao',semAcum:true,neutro:true}
+};
+const _cmpSinal=(v,d,un)=>v==null?'—':(v>0?'+':v<0?'−':'')+_linhF(Math.abs(v),d)+(un?' '+un:'');
+const _cmpCor=v=>v==null?'var(--muted)':(v>=0?'var(--green)':'var(--red)');
+function _cmpMetaTxt(lin,k){
+  const def=LINH_METAS.find(x=>x.k===k);return def&&lin?_linhMetaTxt(lin.metas,def):null;
+}
+function _cmpFichaPico(lin){
+  if(!lin)return null;
+  const v=linhagemPadraoC.filter(x=>_eqId(x.linhagem_id,lin.id)&&x.indicador==='postura').map(x=>parseFloat(x.valor));
+  return v.length?Math.max(...v):null;
+}
+// Produção esperada nas próximas semanas (ficha × aves atuais) — só para lote ativo, fora da muda
+function _cmpProjecaoHtml(lote,r){
+  if(lote.status!=='ativo'||r.corte||!r.linhagem||!_linhIndInfo(r.linhagem.id,'postura'))return '';
+  const aves=parseFloat(avesReais[lote.galpao_id])||0;if(aves<=0)return '';
+  const s0=_linhSemFicha(_mDiff(String(lote.nascimento).slice(0,10),_mHoje()));
+  const L=[];
+  for(let s=s0;s<s0+4;s++){const p=_linhValor(r.linhagem.id,'postura',s);if(p==null)continue;const od=aves*p/100;L.push({s,p,od,os:od*7,cx:od*7/360});}
+  if(!L.length)return '';
+  const f0=v=>Math.round(v).toLocaleString('pt-BR');
+  return '<div style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px"><div style="font-weight:600;font-size:14px;margin-bottom:2px">Produção esperada — próximas semanas</div>'
+    +'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Ficha técnica × '+f0(aves)+' aves atuais (sem considerar mortalidade futura). Semana da ficha: sem. '+s0+' é a atual.</div>'
+    +'<div style="overflow:auto;border:1px solid var(--border);border-radius:10px"><table style="width:100%;border-collapse:collapse;font-size:12px;font-family:var(--mono)"><thead><tr style="text-align:right"><th style="padding:6px 5px;text-align:left">Semana</th><th style="padding:6px 5px">Postura</th><th style="padding:6px 5px">Ovos/dia</th><th style="padding:6px 5px">Ovos/sem.</th><th style="padding:6px 5px">Caixas/sem.</th></tr></thead><tbody>'
+    +L.map(x=>'<tr style="border-top:1px solid var(--border);text-align:right"><td style="padding:5px 5px;text-align:left;font-weight:600">'+x.s+(x.s===s0?' (atual)':'')+'</td><td style="padding:5px 5px">'+_linhF(x.p,1)+'%</td><td style="padding:5px 5px">'+f0(x.od)+'</td><td style="padding:5px 5px">'+f0(x.os)+'</td><td style="padding:5px 5px">'+_linhF(x.cx,1)+'</td></tr>').join('')
+    +'</tbody></table></div><div style="font-size:11px;color:var(--muted);margin-top:6px">Caixa = 360 ovos. Estimativa pela ficha do fabricante, não é previsão de venda.</div></div>';
+}
+async function renderComparativoLinhagem(){
+  const el=document.getElementById('cmp-linhagem');if(!el)return;
+  if(_linhagensOk===null)await carregarLinhagens();
+  if(!document.getElementById('cmp-linhagem'))return;
+  const lotes=[...lotesC].sort((a,b)=>((b.status==='ativo')-(a.status==='ativo'))||(b.id-a.id));
+  if(!lotes.length){el.innerHTML='<h3>Lote × ficha técnica</h3><div class="history-empty">Nenhum lote cadastrado.</div>';return;}
+  let selId=window._cmpLote&&lotes.some(l=>_eqId(l.id,window._cmpLote))?window._cmpLote:lotes[0].id;
+  const lote=lotes.find(l=>_eqId(l.id,selId));
+  const ind=CMP_IND[window._cmpInd]?window._cmpInd:'postura',cfg=CMP_IND[ind];
+  const sa=ind==='postura'||!!cfg.semAcum;   // indicadores semanais (não acumulados)
+  const outro=window._cmpOutro&&!_eqId(window._cmpOutro,lote.id)?lotes.find(l=>_eqId(l.id,window._cmpOutro))||null:null;
+  const selS='font-size:11px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card);max-width:100%';
+  const rotLote=l=>_acEsc((l.galpao_nome||'')+' · '+(l.codigo||l.id)+' — '+(l.raca||'')+(l.status==='ativo'?' (ativo)':' (encerrado)'));
+  let h='<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px"><h3 style="margin:0">Lote × ficha técnica</h3>'
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap"><select id="cmp-lote" style="'+selS+'">'
+    +lotes.map(l=>'<option value="'+l.id+'"'+(_eqId(l.id,selId)?' selected':'')+'>'+rotLote(l)+'</option>').join('')+'</select>'
+    +'<select id="cmp-outro" style="'+selS+'" title="Comparar com outro lote"><option value="">Comparar só com a ficha</option>'
+    +lotes.filter(l=>!_eqId(l.id,selId)).map(l=>'<option value="'+l.id+'"'+(outro&&_eqId(l.id,outro.id)?' selected':'')+'>× '+rotLote(l)+'</option>').join('')+'</select></div></div>';
+  const fim=()=>{
+    el.innerHTML=h;
+    const s=document.getElementById('cmp-lote');if(s)s.onchange=()=>{window._cmpLote=parseInt(s.value);renderComparativoLinhagem();};
+    const o=document.getElementById('cmp-outro');if(o)o.onchange=()=>{window._cmpOutro=o.value?parseInt(o.value):null;renderComparativoLinhagem();};
+    el.querySelectorAll('[data-cmp-ind]').forEach(b=>{b.onclick=()=>{window._cmpInd=b.dataset.cmpInd;renderComparativoLinhagem();};});
+  };
+  if(_linhagensOk===false){h+='<div style="font-size:13px;color:var(--amber)">As tabelas de linhagens ainda não existem. Rode o SQL <b>linhagens_1_criar.sql</b> no Supabase.</div>';fim();return;}
+  if(!histCache.length){h+='<div style="font-size:13px;color:var(--muted)">Carregando o histórico de postura...</div>';fim();return;}
+  const r=linhagemSemanasLote(lote);
+  if(r.aviso){h+='<div style="font-size:13px;color:var(--amber)">'+r.aviso+'</div>';fim();return;}
+  if(!r.linhagem){h+='<div style="font-size:13px;color:var(--amber)">Este lote ainda não tem linhagem vinculada'+(lote.raca?' (texto atual: "'+_acEsc(lote.raca)+'")':'')+'. Vincule em Galpões > lote > Editar dados do lote.</div>';fim();return;}
+  if(!_linhIndInfo(r.linhagem.id,'postura')){h+='<div style="font-size:13px;color:var(--amber)">A linhagem <b>'+_acEsc(r.linhagem.nome)+'</b> ainda não tem a tabela de postura. Cadastre em Postura > Linhagens.</div>';fim();return;}
+  if(!r.semanas.length){h+='<div style="font-size:13px;color:var(--muted)">Este lote ainda não tem registros de postura'+(r.corte?' antes da muda':'')+'.</div>';fim();return;}
+  const lin=r.linhagem,sinal=(v,d)=>_cmpSinal(v,d==null?1:d,'pp');
+  const ultAc=[...r.semanas].reverse().find(w=>w.acum);
+  const fPico=_cmpFichaPico(lin);
+  // ── cartões-resumo do lote ──
+  const idadeFicha=_cmpMetaTxt(lin,'idade50');
+  const card=(t,v,sub,cor)=>'<div class="kpi"><div class="kpi-label">'+t+'</div><div class="kpi-value"'+(cor?' style="color:'+cor+'"':'')+'>'+v+'</div><div class="kpi-sub">'+sub+'</div></div>';
+  const cPico=r.pico?card('Pico de postura',_linhF(r.pico.valor,1)+'%','sem. '+r.pico.sem+(fPico!=null?' · ficha '+_linhF(fPico,1)+'% ('+sinal(r.pico.valor-fPico)+')':''),fPico!=null?_cmpCor(r.pico.valor-fPico):null)
+    :card('Pico de postura','—','nenhuma semana completa ainda'+(fPico!=null?' · ficha '+_linhF(fPico,1)+'%':''));
+  const cIdade=card('Idade a 50% de produção',r.idade50!=null?r.idade50+' dias':'—',r.idade50!=null?(idadeFicha?'ficha '+idadeFicha:'sem ficha'):(r.idade50JaAcima?'já estava acima de 50% ao chegar':'ainda não atingiu 50%')+(idadeFicha?' · ficha '+idadeFicha:''));
+  const vFicha=ultAc&&ultAc.viabEsp!=null,viabGeral=_cmpMetaTxt(lin,'viab_postura');
+  const cViab=ultAc?card('Viabilidade (sem. '+ultAc.sem+')',_linhF(ultAc.viab,2)+'%'+(ultAc.falta>0?'*':''),vFicha?'ficha '+_linhF(ultAc.viabEsp,2)+'% ('+sinal(ultAc.viabDif,2)+')':(viabGeral?'ficha: '+viabGeral+' na postura':'sem ficha'),vFicha?_cmpCor(ultAc.viabDif):null)
+    :card('Viabilidade','—',out_semAves(r));
+  const oFicha=ultAc&&ultAc.ovosAjEsp!=null;
+  const cOvos=ultAc?card('Ovos/ave alojada (sem. '+ultAc.sem+')',_linhF(ultAc.ovosAj,1)+(ultAc.falta>0?'*':''),oFicha?'ficha '+_linhF(ultAc.ovosAjEsp,1)+' ('+_cmpSinal(ultAc.ovosAjDif,1,'ovos')+')':'sem ficha',oFicha?_cmpCor(ultAc.ovosAjDif):null)
+    :card('Ovos/ave alojada','—',out_semAves(r));
+  h+='<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Linhagem <b>'+_acEsc(lin.nome)+'</b> · semana da ficha: sem. N = dias de vida 7N−6 a 7N (nascimento '+fmtD(lote.nascimento)+')'
+    +(r.corte?' · postura até '+fmtD(_mAdd(r.corte,-1))+' (dia anterior à muda)':'')
+    +(r.corteAcum&&r.corteAcum!==r.corte?' · acumulados até '+fmtD(_mAdd(r.corteAcum,-1))+' (dia anterior à 1ª saída para abate)':'')+'</div>';
+  h+='<div class="kpi-grid" style="margin-bottom:12px">'+cPico+cIdade+cViab+cOvos+'</div>';
+  // ── botões de indicador ──
+  h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">'+Object.keys(CMP_IND).map(k=>'<button type="button" class="g-btn" data-cmp-ind="'+k+'" style="'+(k===ind?'background:var(--green);color:#fff':'')+'">'+CMP_IND[k].rot+'</button>').join('')+'</div>';
+  if(!sa&&!(r.avesIni>0)){h+='<div style="font-size:13px;color:var(--amber)">Este lote não tem o número de aves iniciais. Preencha em Galpões > lote > Editar dados do lote para calcular '+cfg.rot.toLowerCase()+'.</div>';fim();return;}
+  let rOut=null,mapOut=new Map();
+  if(outro){rOut=linhagemSemanasLote(outro);if(!rOut.aviso)rOut.semanas.forEach(w=>mapOut.set(w.sem,w));}
+  const dado=w=>sa?w[cfg.real]:(w.acum?w[cfg.real]:null);
+  const comDif=r.semanas.filter(w=>(sa||w.acum)&&w[cfg.dif]!=null);
+  const media=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
+  const u=cfg.un?cfg.un:'';
+  const ultima=[...r.semanas].reverse().find(w=>dado(w)!=null);
+  if(ind==='postura'){
+    const mReal=media(comDif.map(w=>w.real)),mEsp=media(comDif.map(w=>w.esp)),mDif=media(comDif.map(w=>w.dif)),acima=comDif.filter(w=>w.dif>=0).length;
+    h+='<div class="kpi-grid" style="margin-bottom:10px">'
+      +card('Média real',_linhF(mReal,1)+'%','esperada '+_linhF(mEsp,1)+'%')
+      +card('Variação média',sinal(mDif),comDif.length+' semana(s) com ficha',_cmpCor(mDif))
+      +card('Semanas na meta',acima+' de '+comDif.length,'real ≥ esperado')
+      +card('Última semana (sem. '+(ultima?ultima.sem:'—')+')',ultima?_linhF(ultima.real,1)+'%':'—',ultima&&ultima.esp!=null?'esperada '+_linhF(ultima.esp,1)+'% · '+sinal(ultima.dif):'sem ficha',_cmpCor(ultima?ultima.dif:null))+'</div>';
+  }else if(ind==='cons'){
+    const cw=r.semanas.filter(w=>w.cons!=null);
+    if(!cw.length)h+='<div style="font-size:12px;color:var(--amber);margin-bottom:8px">Sem estimativa de consumo: é preciso ter ao menos 2 fabricações de ração <b>Postura</b> para este galpão (e lote), em Ração. A estimativa só começa na data da 1ª fabricação.</div>';
+    else{
+      const cd=cw.filter(w=>w.consDif!=null),ref=w=>w.consEsp!=null?w.consEsp:(w.consFaixa?(w.consFaixa[0]+w.consFaixa[1])/2:null);
+      const mReal=media(cw.map(w=>w.cons)),mDif=media(cd.map(w=>w.consDif)),ult=cw[cw.length-1];
+      const semFichaSem=!_linhIndInfo(lin.id,'consumo_racao');
+      h+='<div class="kpi-grid" style="margin-bottom:10px">'
+        +card('Consumo médio',_linhF(mReal,1)+' g','g/ave/dia · '+cw.length+' semana(s)')
+        +card('Variação média',cd.length?_cmpSinal(mDif,1,'g'):'—',cd.length?(semFichaSem?'em relação à faixa geral da ficha':'real − ficha, g/ave/dia'):'sem ficha para comparar')
+        +card('Última semana (sem. '+ult.sem+')',_linhF(ult.cons,1)+' g'+(ult.consEst||ult.consDias<7?'*':''),ult.consEsp!=null?'ficha '+_linhF(ult.consEsp,1)+' g':(ult.consFaixa?'faixa da ficha '+_linhF(ult.consFaixa[0],0)+'–'+_linhF(ult.consFaixa[1],0)+' g':'sem ficha'))
+        +card('Semanas acima da ficha',cd.filter(w=>w.consDif>0).length+' de '+cd.length,'consumo maior que o esperado')+'</div>';
+    }
+  }else{
+    const temFicha=!!_linhIndInfo(lin.id,cfg.ficha);
+    if(!temFicha)h+='<div style="font-size:12px;color:var(--amber);margin-bottom:8px">A ficha de <b>'+_acEsc(lin.nome)+'</b> não traz '+cfg.rot.toLowerCase()+' semana a semana'+(ind==='viab'&&viabGeral?' (referência geral: '+viabGeral+' no período de postura; '+(_cmpMetaTxt(lin,'viab_recria')?_cmpMetaTxt(lin,'viab_recria')+' na recria':'')+')':'')+'. Mostrando só o valor real do lote.</div>';
+  }
+  h+='<div style="position:relative;height:220px;margin-bottom:10px"><canvas id="cmp-chart"></canvas></div>';
+  const celReal=w=>{
+    if(ind==='cons'){
+      if(w.cons==null)return '<span title="Sem estimativa nesta semana (antes da 1ª fabricação de ração ou sem registros)" style="color:var(--muted)">—</span>';
+      const tip=[];if(w.consDias<7)tip.push('média de '+w.consDias+' de 7 dias');if(w.consEst)tip.push('há dias depois da última fabricação (usa o intervalo anterior)');
+      return _linhF(w.cons,cfg.dec)+u+(tip.length?'<sup title="'+_acEsc(tip.join('; '))+'">*</sup>':'');
+    }
+    if(ind==='postura')return w.real!=null?_linhF(w.real,1)+'%'+(w.incompleto?'<sup title="Semana incompleta: média de '+w.dias+' de 7 dias">*</sup>':''):'<span title="Sem registros nesta semana" style="color:var(--muted)">—*</span>';
+    if(!w.acum)return '<span title="Depois do início da muda/abate, ou lote sem aves iniciais" style="color:var(--muted)">—</span>';
+    const tip=[];if(w.falta>0)tip.push(w.falta+' dia(s) sem registro até esta semana'+(ind==='ovos'?' (valor subestimado)':' (mortes não lançadas podem estar faltando)'));if(w.parcial)tip.push('semana em andamento: ficha proporcional aos dias decorridos');
+    return _linhF(w[cfg.real],cfg.dec)+(u?u:'')+(tip.length?'<sup title="'+_acEsc(tip.join('; '))+'">*</sup>':'');
+  };
+  const celEsp=w=>w[cfg.esp]!=null?_linhF(w[cfg.esp],cfg.dec)+u:(ind==='cons'&&w.consFaixa?'<span title="Faixa geral da ficha (não há tabela semanal)">'+_linhF(w.consFaixa[0],0)+'–'+_linhF(w.consFaixa[1],0)+u+'</span>':'<span style="color:var(--muted)">—</span>');
+  const celOut=w=>{const o=mapOut.get(w.sem);if(!o)return '<span style="color:var(--muted)">—</span>';const v=sa?o[cfg.real]:(o.acum?o[cfg.real]:null);return v!=null?_linhF(v,cfg.dec)+u:'<span style="color:var(--muted)">—</span>';};
+  h+='<div style="max-height:420px;overflow:auto;border:1px solid var(--border);border-radius:10px"><table style="width:100%;border-collapse:collapse;font-size:13px;font-family:var(--mono)"><thead><tr style="position:sticky;top:0;background:var(--card);text-align:right"><th style="padding:7px 8px;text-align:left">Semana</th><th style="padding:7px 8px">'+cfg.rot+' real</th><th style="padding:7px 8px">Esperada (ficha)</th><th style="padding:7px 8px">Variação</th>'
+    +(outro?'<th style="padding:7px 8px" title="'+_acEsc(outro.codigo||'')+'">'+_acEsc(outro.codigo||'Outro lote')+'</th>':'')+'</tr></thead><tbody>'
+    +[...r.semanas].reverse().map(w=>'<tr style="border-top:1px solid var(--border);text-align:right"><td style="padding:6px 8px;text-align:left;font-weight:600">'+w.sem+'</td>'
+      +'<td style="padding:6px 8px">'+celReal(w)+'</td><td style="padding:6px 8px">'+celEsp(w)+'</td>'
+      +'<td style="padding:6px 8px;color:'+(cfg.neutro?'inherit':_cmpCor(w[cfg.dif]))+'">'+_cmpSinal(w[cfg.dif],cfg.dec,cfg.dun)+'</td>'+(outro?'<td style="padding:6px 8px">'+celOut(w)+'</td>':'')+'</tr>').join('')+'</tbody></table></div>';
+  let nota;
+  if(ind==='postura')nota='* semana incompleta: média apenas dos dias com registro (passe o mouse para ver quantos). Variação em pontos percentuais (real − esperado). Não entram: saídas para abate e dias da muda em diante.';
+  else if(ind==='cons')nota='Consumo estimado = peso de cada fabricação de ração Postura ÷ dias até a próxima fabricação, dividido pelas aves do dia (não é consumo medido: sobras no silo e desperdício entram como consumo). * semana com menos de 7 dias de registro ou depois da última fabricação (usa o intervalo anterior). Variação em g/ave/dia (real − ficha); sem tabela semanal, compara com a faixa geral. Dias da muda em diante não entram.';
+  else if(ind==='viab')nota='Viabilidade = 1 − mortes acumuladas ÷ '+Math.round(r.avesIni).toLocaleString('pt-BR')+' aves iniciais (abate não é mortalidade). * há dia(s) sem registro (mortes não lançadas deixam o valor acima do real) ou a semana está em andamento.';
+  else nota='Ovos por ave alojada = ovos acumulados desde a chegada ÷ '+Math.round(r.avesIni).toLocaleString('pt-BR')+' aves iniciais. * há dia(s) sem registro (valor subestimado) ou a semana está em andamento (a ficha é comparada proporcionalmente).';
+  h+='<div style="font-size:11px;color:var(--muted);margin-top:6px">'+nota+(outro?' Coluna extra: '+_acEsc(outro.codigo||'outro lote')+' na mesma semana de vida.':'')+'</div>';
+  h+=_cmpProjecaoHtml(lote,r);
+  fim();
+  try{
+    if(window._cmpChart){window._cmpChart.destroy();window._cmpChart=null;}
+    const cv=document.getElementById('cmp-chart');
+    if(cv&&typeof Chart!=='undefined'){
+      const labels=r.semanas.map(w=>w.sem);
+      const ds=[{label:'Real',data:r.semanas.map(w=>dado(w)!=null?dado(w):null),borderColor:'#2F6DB5',backgroundColor:'#2F6DB5',tension:.25,pointRadius:2,spanGaps:false},
+        {label:'Esperada (ficha)',data:r.semanas.map(w=>w[cfg.esp]!=null?w[cfg.esp]:null),borderColor:'#8A8F87',backgroundColor:'#8A8F87',borderDash:[6,4],tension:.25,pointRadius:0,spanGaps:true}];
+      if(outro)ds.push({label:'Lote '+(outro.codigo||''),data:r.semanas.map(w=>{const o=mapOut.get(w.sem);if(!o)return null;const v=sa?o[cfg.real]:(o.acum?o[cfg.real]:null);return v!=null?v:null;}),borderColor:'#E9A23B',backgroundColor:'#E9A23B',tension:.25,pointRadius:2,spanGaps:false});
+      if(ind==='cons'&&r.semanas.some(w=>w.consFaixa)){
+        ds.push({label:'Faixa da ficha (mín.)',data:r.semanas.map(w=>w.consFaixa?w.consFaixa[0]:null),borderColor:'#B9BDB5',backgroundColor:'#B9BDB5',borderDash:[2,3],pointRadius:0,spanGaps:true});
+        ds.push({label:'Faixa da ficha (máx.)',data:r.semanas.map(w=>w.consFaixa?w.consFaixa[1]:null),borderColor:'#B9BDB5',backgroundColor:'#B9BDB5',borderDash:[2,3],pointRadius:0,spanGaps:true});
+      }
+      const y={title:{display:true,text:cfg.rot+(cfg.cun?' ('+cfg.cun+')':(cfg.un?' ('+cfg.un+')':''))}};if(cfg.ymin!=null)y.suggestedMin=cfg.ymin;if(cfg.ymax!=null)y.suggestedMax=cfg.ymax;
+      window._cmpChart=new Chart(cv.getContext('2d'),{type:'line',data:{labels,datasets:ds},options:{responsive:true,maintainAspectRatio:false,scales:{x:{title:{display:true,text:'Semana da ficha'}},y},plugins:{legend:{position:'bottom'}}}});
+    }
+  }catch(e){console.error('Gráfico da linhagem',e);}
+}
+function out_semAves(r){return r.avesIni>0?'sem dados no período':'preencha as aves iniciais do lote';}
+
+// ── Alerta na Página Inicial: postura abaixo da ficha por semanas seguidas ──
+const LINH_ALERTA_PP=3,LINH_ALERTA_SEMANAS=2;
+function linhagemAlertasHome(){
+  const out=[];
+  if(_linhagensOk!==true||!histCache.length)return out;
+  const semAtual=lote=>_linhSemFicha(_mDiff(String(lote.nascimento).slice(0,10),_mHoje()));
+  lotesC.filter(l=>l.status==='ativo'&&l.linhagem_id!=null&&l.nascimento).forEach(l=>{
+    const r=linhagemSemanasLote(l);
+    if(r.aviso||!r.linhagem||r.corte||!_linhIndInfo(r.linhagem.id,'postura'))return;
+    const ok=r.semanas.filter(w=>w.dias>=5&&w.dif!=null);
+    if(ok.length<LINH_ALERTA_SEMANAS)return;
+    const ult=ok.slice(-LINH_ALERTA_SEMANAS);
+    for(let i=1;i<ult.length;i++)if(ult[i].sem!==ult[i-1].sem+1)return;
+    if(ult[ult.length-1].sem<semAtual(l)-2)return;   // dados antigos demais para alertar
+    if(ult.every(w=>w.dif<=-LINH_ALERTA_PP))out.push({lote:l,linhagem:r.linhagem,semanas:ult});
+  });
+  return out;
+}
+function renderInicioDesempenho(){
+  const card=document.getElementById('inicio-desempenho-card'),el=document.getElementById('inicio-desempenho');
+  if(!card||!el)return;
+  const al=linhagemAlertasHome();
+  if(!al.length){card.style.display='none';el.innerHTML='';return;}
+  card.style.display='';
+  el.innerHTML=al.map(a=>{
+    const m=a.semanas.reduce((s,w)=>s+w.dif,0)/a.semanas.length;
+    return '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;margin-bottom:8px;background:var(--amber-pale);border-left:4px solid var(--amber);border-radius:10px">'
+      +'<div style="font-size:13px"><b>'+_acEsc(a.lote.galpao_nome||'')+' · '+_acEsc(a.lote.codigo||'')+'</b> — postura '+_linhF(Math.abs(m),1)+' pp abaixo da ficha ('+_acEsc(a.linhagem.nome)+') nas semanas '+a.semanas.map(w=>w.sem).join(' e ')+'<div style="font-size:11px;color:var(--muted);margin-top:2px">Real '+a.semanas.map(w=>_linhF(w.real,1)+'%').join(' / ')+' · esperado '+a.semanas.map(w=>_linhF(w.esp,1)+'%').join(' / ')+'</div></div>'
+      +'<button type="button" class="g-btn g-btn-edit" data-desemp-lote="'+a.lote.id+'">Ver comparação</button></div>';
+  }).join('')+'<div style="font-size:11px;color:var(--muted)">Alerta quando a postura fica '+LINH_ALERTA_PP+' pontos percentuais ou mais abaixo da ficha por '+LINH_ALERTA_SEMANAS+' semanas seguidas (semanas com ao menos 5 dias de registro).</div>';
+  el.querySelectorAll('[data-desemp-lote]').forEach(b=>{b.onclick=()=>{window._cmpLote=parseInt(b.dataset.desempLote);window._cmpInd='postura';setTab('postura');renderPosturaTab('dashboard');};});
+}
+
 function renderDashInto(panel){
   panel.innerHTML=`
-    <div class="kpi-grid">
-      <div class="kpi"><div class="kpi-label">Total aves</div><div class="kpi-value" id="kpi-total-aves">-</div><div class="kpi-sub">todos os galpões</div></div>
-      <div class="kpi"><div class="kpi-label">Ovos hoje</div><div class="kpi-value" id="kpi-ovos-hoje">-</div><div class="kpi-sub" id="kpi-ovos-pentes">-</div></div>
-      <div class="kpi"><div class="kpi-label">Mortes hoje</div><div class="kpi-value" id="kpi-mortes-hoje">-</div><div class="kpi-sub">acumulado do dia</div></div>
-      <div class="kpi"><div class="kpi-label">Postura média</div><div class="kpi-value" id="kpi-postura-media">-</div><div class="kpi-sub">todos os galpões</div></div>
-    </div>
-    <div class="dash-card"><h3>Postura por galpão (hoje)</h3><div id="postura-bars"></div></div>
-    <div class="dash-card">
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-        <h3 style="margin:0">Postura %</h3>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <select id="dash-filter-lote" style="font-size:11px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card)" onchange="renderDashChart()">
-            <option value="">Todos os galpões</option>
-            ${lotesC.filter(l=>l.status==='ativo').map(l=>'<option value="'+l.id+'">'+l.galpao_nome+' - '+l.raca+'</option>').join('')}
-          </select>
-          <select id="dash-filter-tipo-periodo" style="font-size:11px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card)" onchange="atualizaSelectPeriodo()">
-            <option value="mes">Por mês</option>
-            <option value="ano">Por ano</option>
-            <option value="lote">Desde início do lote</option>
-          </select>
-          <select id="dash-filter-periodo" style="font-size:11px;font-family:var(--mono);border:1.5px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card)" onchange="renderDashChart()"></select>
-        </div>
-      </div>
-      <canvas id="chart-postura" height="200"></canvas>
-    </div>
-    <div class="dash-card"><h3>Galinhas por galpão</h3><div id="aves-por-galpao"></div></div>`;
-  renderDash();
+    <div class="dash-card" id="cmp-linhagem"><h3>Lote × ficha técnica</h3><div style="font-size:13px;color:var(--muted)">Carregando...</div></div>`;
+  renderComparativoLinhagem();
 }
 // =============================================
 const PRODUTOS_VENDA=['Ovos tipo Jumbo','Ovos tipo Extra','Ovos tipo A','Ovos tipo B','Ovos tipo C','Ovos Sujos','Ovos trincados'];
@@ -6064,6 +6631,13 @@ function acertoQuitInfo(a){
   return {saldo:sf,abs,quitado,restante:Math.max(restante,0),excedente:restante<-0.004?-restante:0,status};
 }
 const _acStatusRot={pendente:['Pendente','var(--amber)','var(--amber-pale)'],parcial:['Parcialmente quitado','var(--blue)','var(--blue-pale)'],quitado:['Quitado','var(--green)','var(--green-pale)'],zerado:['Sem saldo','var(--muted)','var(--border)'],pago_a_mais:['Pago a mais','var(--red)','var(--red-pale)']};
+// ── Transferência de saldo: quitar um acerto passando o que falta para outro acerto aberto ──
+// A quitação guarda destino_acerto_id + destino_lancamento_id; o lançamento no destino tem origem 'saldo_acerto'
+// (origem_id = id do acerto de origem) e descrição "Saldo do acerto N". Cancelar um lado cancela o outro.
+const _acNumAcerto=id=>{const x=acertosC.find(a=>_eqId(a.id,id));return x?x.numero:'?';};
+const _acQuitEhTransf=q=>!!q&&q.destino_acerto_id!=null;
+const _acQuitRotulo=q=>_acQuitEhTransf(q)?('Transferido para o Acerto '+_acNumAcerto(q.destino_acerto_id)+(q.obs?' · '+q.obs:'')):(q.obs||'');
+const _acTransfTotal=aid=>_acR2(_acQuits(aid).filter(_acQuitEhTransf).reduce((s,q)=>s+(parseFloat(q.valor)||0),0));
 const _acBadge=(txt,cor,fundo)=>'<span style="display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;color:'+cor+';background:'+fundo+'">'+_acEsc(txt)+'</span>';
 
 // ── Origens do SmartEggs que podem entrar no acerto ──
@@ -6269,6 +6843,7 @@ function _acDetalhe(panel,a){
       +'<div style="color:var(--muted)">HAVER '+_acFmt(t.por[k].haver)+' · DEVE '+_acFmt(t.por[k].deve)+'</div><div>'+acertoSaldoTexto(t.por[k].saldo,true)+'</div></div>').join('')+'</div>';
   if(fechado&&qi.abs>0.004){
     h+='<div style="margin-top:10px;font-size:13px;border-top:1px solid var(--border);padding-top:8px">Quitado <b>'+_acFmt(qi.quitado)+'</b> de <b>'+_acFmt(qi.abs)+'</b>'
+      +(_acTransfTotal(a.id)>0.004?' <span style="color:var(--muted)">(dos quais '+_acFmt(_acTransfTotal(a.id))+' transferido(s) para outro acerto)</span>':'')
       +(qi.restante>0.004?' · falta <b>'+_acFmt(qi.restante)+'</b> ('+(qi.saldo>0?ACERTO_NOME_DEVE+' paga a '+ACERTO_NOME_HAVER:ACERTO_NOME_HAVER+' paga a '+ACERTO_NOME_DEVE)+')':'')
       +(qi.excedente>0.004?' · <span style="color:var(--red)">pago a mais '+_acFmt(qi.excedente)+'</span>':'')+'</div>';
   }
@@ -6292,7 +6867,7 @@ function _acDetalhe(panel,a){
     const v=parseFloat(l.valor)||0;
     if(!l.cancelado)acum+=(l.lado==='haver'?v:-v);
     let aviso='';
-    if(l.origem!=='avulso'&&!l.cancelado){
+    if(l.origem!=='avulso'&&l.origem!=='saldo_acerto'&&!l.cancelado){
       const it=mapaOrigem[_acChave(l.origem,l.origem_id,l.origem_lote_id)];
       if(!it)aviso='<div style="font-size:11px;color:var(--red)">⚠ origem removida do sistema</div>';
       else if(l.origem_valor!=null&&Math.abs(_acR2(it.valor)-_acR2(l.origem_valor))>0.004)aviso='<div style="font-size:11px;color:var(--red)">⚠ origem alterada (hoje '+_acFmt(it.valor)+')</div>';
@@ -6300,7 +6875,7 @@ function _acDetalhe(panel,a){
     const riscado=l.cancelado?'text-decoration:line-through;opacity:.55;':'';
     h+='<div style="display:grid;grid-template-columns:1fr 84px 84px;gap:6px;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;'+riscado+'">'
       +'<div><div>'+_acEsc(l.descricao)+(l.tipo==='pessoal'?' <span class="tag" style="background:var(--purple-pale);color:var(--purple)">Pessoal</span>':'')+'</div>'
-      +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(l.data)+(l.origem!=='avulso'?' · do sistema':'')+(l.cancelado?'':' · saldo '+(acum>0.004?'+':acum<-0.004?'−':'')+_acFmt(Math.abs(acum)))+'</div>'+aviso
+      +'<div style="font-size:11px;font-family:var(--mono);color:var(--muted)">'+fmtD(l.data)+(l.origem==='saldo_acerto'?' · transferido do Acerto '+_acNumAcerto(l.origem_id):(l.origem!=='avulso'?' · do sistema':''))+(l.cancelado?'':' · saldo '+(acum>0.004?'+':acum<-0.004?'−':'')+_acFmt(Math.abs(acum)))+'</div>'+aviso
       +(l.cancelado?'<div style="font-size:11px;color:var(--red)">Cancelado por '+_acEsc(l.cancelado_por||'?')+': '+_acEsc(l.motivo_cancelamento||'')+'</div>'
         :(!fechado?'<button type="button" class="g-btn" style="background:var(--red-pale);color:var(--red);margin-top:4px" data-ac-canc-l="'+l.id+'">Cancelar</button>':''))+'</div>'
       +'<div style="text-align:right;font-family:var(--mono);color:var(--amber);white-space:nowrap">'+(l.lado==='deve'?_acNum2(v):'')+'</div>'
@@ -6318,7 +6893,7 @@ function _acDetalhe(panel,a){
     if(!quits.length)h+='<div style="font-size:13px;color:var(--muted)">Nenhuma quitação registrada.</div>';
     quits.forEach(q=>{
       h+='<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;'+(q.cancelado?'text-decoration:line-through;opacity:.55':'')+'">'
-        +'<div><div style="font-family:var(--mono)">'+fmtD(q.data)+(q.obs?' · '+_acEsc(q.obs):'')+'</div>'
+        +'<div><div style="font-family:var(--mono)">'+fmtD(q.data)+(_acQuitRotulo(q)?' · '+_acEsc(_acQuitRotulo(q)):'')+'</div>'
         +(q.cancelado?'<div style="font-size:11px;color:var(--red);text-decoration:none">Cancelada por '+_acEsc(q.cancelado_por||'?')+': '+_acEsc(q.motivo_cancelamento||'')+'</div>':'<button type="button" class="g-btn" style="background:var(--red-pale);color:var(--red)" data-ac-canc-q="'+q.id+'">Cancelar</button>')+'</div>'
         +'<div style="font-family:var(--mono);font-weight:600;color:var(--green)">'+_acFmt(q.valor)+'</div></div>';
     });
@@ -6653,7 +7228,7 @@ function _acMontarPdf(a){
       doc.autoTable({
         startY:y+3,margin:{left:M,right:M,bottom:16},theme:'grid',
         head:[['Data','Observação','Valor pago (R$)']],
-        body:quits.map(q=>[fmtD(q.data),tx(q.obs||''),_acPdfNum(q.valor)]),
+        body:quits.map(q=>[fmtD(q.data),tx(_acQuitRotulo(q)),_acPdfNum(q.valor)]),
         styles:{font:'helvetica',fontSize:9,cellPadding:2,lineColor:[217,212,199],lineWidth:.2,textColor:[30,30,30]},
         headStyles:{fillColor:[26,58,42],textColor:255,fontStyle:'bold'},
         columnStyles:{0:{cellWidth:24},2:{halign:'right',cellWidth:34}},
@@ -6712,8 +7287,25 @@ function _acCancelar(tipo,id){
   const reg=(isL?acertoLancC:acertoQuitC).find(x=>_eqId(x.id,id));if(!reg||reg.cancelado)return;
   const a=acertosC.find(x=>_eqId(x.id,reg.acerto_id));
   if(isL&&a&&a.status!=='aberto'){toast('Acerto fechado: reabra para cancelar lançamentos.',true);return;}
+  // Transferência de saldo: a quitação (acerto de origem) e o lançamento "Saldo do acerto N" (acerto de destino) caem juntos
+  let par=null;
+  if(isL&&reg.origem==='saldo_acerto'){
+    const q=acertoQuitC.find(x=>!x.cancelado&&x.destino_lancamento_id!=null&&_eqId(x.destino_lancamento_id,reg.id));
+    if(q)par={tipo:'quitacao',reg:q,acerto:acertosC.find(x=>_eqId(x.id,q.acerto_id))};
+  }else if(!isL&&reg.destino_lancamento_id!=null){
+    const l=acertoLancC.find(x=>!x.cancelado&&_eqId(x.id,reg.destino_lancamento_id));
+    if(l){
+      const ad=acertosC.find(x=>_eqId(x.id,l.acerto_id));
+      if(ad&&ad.status!=='aberto'){toast('O saldo foi transferido para o Acerto '+ad.numero+', que está fechado. Reabra esse acerto antes de cancelar a transferência.',true);return;}
+      par={tipo:'lancamento',reg:l,acerto:ad};
+    }
+  }
+  const avisoPar=par?'<div style="font-size:12px;background:var(--amber-pale);color:var(--amber);border-radius:8px;padding:8px 10px;margin-bottom:10px">⚠ Isto faz parte de uma transferência de saldo. '
+    +(par.tipo==='quitacao'?'A quitação do <b>Acerto '+(par.acerto?par.acerto.numero:'?')+'</b> também será cancelada e esse acerto volta a ter '+_acFmt(par.reg.valor)+' a quitar.'
+      :'O lançamento <b>"Saldo do acerto '+(a?a.numero:'?')+'"</b> no <b>Acerto '+(par.acerto?par.acerto.numero:'?')+'</b> também será cancelado.')+'</div>':'';
   const m=_acModal(isL?'Cancelar lançamento?':'Cancelar quitação?',
-    '<div style="background:var(--bg);border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:10px">'+(isL?'<b>'+_acEsc(reg.descricao)+'</b><br>':'')+'<span style="font-family:var(--mono)">'+fmtD(reg.data)+' · '+_acFmt(reg.valor)+(isL?' · '+(reg.lado==='haver'?'HAVER':'DEVE'):'')+'</span></div>'
+    '<div style="background:var(--bg);border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:10px">'+(isL?'<b>'+_acEsc(reg.descricao)+'</b><br>':(_acQuitEhTransf(reg)?'<b>'+_acEsc(_acQuitRotulo(reg))+'</b><br>':''))+'<span style="font-family:var(--mono)">'+fmtD(reg.data)+' · '+_acFmt(reg.valor)+(isL?' · '+(reg.lado==='haver'?'HAVER':'DEVE'):'')+'</span></div>'
+    +avisoPar
     +_acCampo('Motivo do cancelamento (obrigatório)','<input class="field-input" id="ac-c-mot" placeholder="Ex.: lançado em duplicidade">')
     +'<div style="font-size:12px;color:var(--muted)">Nada é apagado: o registro continua no histórico, riscado, com o motivo.</div>'+_acBtns({ok:'Cancelar '+(isL?'lançamento':'quitação'),perigo:true}));
   m.q('[data-ac="cancelar"]').textContent='Voltar';
@@ -6722,11 +7314,25 @@ function _acCancelar(tipo,id){
     const btn=this,mot=m.q('#ac-c-mot').value.trim();
     if(mot.length<3){toast('Informe o motivo do cancelamento',true);return;}
     btn.disabled=true;
-    const corpo={cancelado:true,motivo_cancelamento:mot,cancelado_por:_acUsuario(),cancelado_em:new Date().toISOString()};
-    const r=await _acPatch((isL?'acerto_lancamentos':'acerto_quitacoes')+'?id=eq.'+id,corpo);
-    if(!r||!r.length){toast('Não foi possível cancelar (erro/permissão). Nada foi alterado.',true);btn.disabled=false;return;}
-    if(isL)acertoLancC=acertoLancC.map(x=>_eqId(x.id,id)?{...x,...corpo}:x);else acertoQuitC=acertoQuitC.map(x=>_eqId(x.id,id)?{...x,...corpo}:x);
-    m.fechar();toast((isL?'Lançamento':'Quitação')+' cancelado(a)');_acRender();
+    const agora=new Date().toISOString();
+    const corpo={cancelado:true,motivo_cancelamento:mot,cancelado_por:_acUsuario(),cancelado_em:agora};
+    const tabDe=ehL=>ehL?'acerto_lancamentos':'acerto_quitacoes';
+    const aplicaCache=(ehL,rid,c)=>{if(ehL)acertoLancC=acertoLancC.map(x=>_eqId(x.id,rid)?{...x,...c}:x);else acertoQuitC=acertoQuitC.map(x=>_eqId(x.id,rid)?{...x,...c}:x);};
+    // 1) o lado de fora primeiro (se falhar, nada mudou)
+    let corpoPar=null;
+    if(par){
+      corpoPar={...corpo,motivo_cancelamento:mot+' (transferência de saldo cancelada)'};
+      const rp=await _acPatch(tabDe(par.tipo==='lancamento')+'?id=eq.'+par.reg.id,corpoPar);
+      if(!rp||!rp.length){toast('Não foi possível cancelar a transferência (erro/permissão). Nada foi alterado.',true);btn.disabled=false;return;}
+    }
+    // 2) o registro clicado; se falhar, devolve o par ao estado anterior
+    const r=await _acPatch(tabDe(isL)+'?id=eq.'+id,corpo);
+    if(!r||!r.length){
+      if(par){await _acPatch(tabDe(par.tipo==='lancamento')+'?id=eq.'+par.reg.id,{cancelado:false,motivo_cancelamento:null,cancelado_por:null,cancelado_em:null});}
+      toast('Não foi possível cancelar (erro/permissão). Nada foi alterado.',true);btn.disabled=false;return;
+    }
+    aplicaCache(isL,id,corpo);if(par)aplicaCache(par.tipo==='lancamento',par.reg.id,corpoPar);
+    m.fechar();toast(par?'Transferência cancelada (os dois lados)':(isL?'Lançamento':'Quitação')+' cancelado(a)');_acRender();
   };
 }
 
@@ -6759,23 +7365,95 @@ function _acQuitar(a){
   const qi=acertoQuitInfo(a);
   if(qi.restante<=0.004){toast('Este acerto não tem saldo a quitar.',true);return;}
   const quem=qi.saldo>0?ACERTO_NOME_DEVE+' paga a '+ACERTO_NOME_HAVER:ACERTO_NOME_HAVER+' paga a '+ACERTO_NOME_DEVE;
+  const abertos=acertosC.filter(x=>x.status==='aberto'&&!_eqId(x.id,a.id)).sort((x,y)=>(y.numero||0)-(x.numero||0));
+  const prox=acertosC.reduce((mx,x)=>Math.max(mx,x.numero||0),0)+1;
+  const rd=(v,t,ch)=>'<label style="flex:1 1 150px;display:flex;align-items:center;gap:8px;padding:10px;border:1.5px solid var(--border);border-radius:10px;cursor:pointer;font-size:13px"><input type="radio" name="ac-q-modo" value="'+v+'"'+(ch?' checked':'')+'> <span>'+t+'</span></label>';
   const m=_acModal('Registrar quitação',
-    '<div style="font-size:13px;margin-bottom:10px">Falta quitar <b>'+_acFmt(qi.restante)+'</b> ('+quem+').</div>'
-    +_acCampo('Data do pagamento','<input class="field-input" type="date" id="ac-q-data" value="'+_acHoje()+'">')
-    +_acCampo('Valor pago (R$)','<input class="field-input" id="ac-q-valor" inputmode="decimal" value="'+String(qi.restante).replace('.',',')+'">')
+    '<div style="font-size:13px;margin-bottom:10px">Falta quitar <b>'+_acFmt(qi.restante)+'</b> ('+quem+').'+(qi.quitado>0.004?' <span style="color:var(--muted)">Já quitado: '+_acFmt(qi.quitado)+'.</span>':'')+'</div>'
+    +'<div class="field-group"><div class="field-label">Como quitar</div><div style="display:flex;gap:8px;flex-wrap:wrap">'
+      +rd('pagamento','<b>Pagamento</b><br><span style="font-size:11px;color:var(--muted)">o valor foi pago</span>',true)
+      +rd('transferir','<b>Transferir o saldo</b><br><span style="font-size:11px;color:var(--muted)">o que falta vai para outro acerto</span>',false)+'</div></div>'
+    +_acCampo('<span id="ac-q-rotdata">Data do pagamento</span>','<input class="field-input" type="date" id="ac-q-data" value="'+_acHoje()+'">')
+    +'<div id="ac-q-pag">'+_acCampo('Valor pago (R$)','<input class="field-input" id="ac-q-valor" inputmode="decimal" value="'+String(qi.restante).replace('.',',')+'">')+'</div>'
+    +'<div id="ac-q-tr" style="display:none">'
+      +'<div style="font-size:13px;background:var(--bg);border-radius:10px;padding:10px 12px;margin-bottom:10px">Serão transferidos <b>'+_acFmt(qi.restante)+'</b> (tudo o que falta quitar). Entra no acerto escolhido como <b>"Saldo do acerto '+a.numero+'"</b>, no lado de quem tem o crédito ('+(qi.saldo>0?'<b>HAVER</b> do '+ACERTO_NOME_HAVER:'<b>DEVE</b> ao '+ACERTO_NOME_DEVE)+'), como Profissional. Este acerto fica quitado.</div>'
+      +_acCampo('Transferir para','<select class="field-input" id="ac-q-dest">'+(abertos.length?'<option value="">Selecione o acerto...</option>':'')
+        +abertos.map(x=>'<option value="'+x.id+'">Acerto '+x.numero+(x.titulo?' · '+_acEsc(x.titulo):'')+'</option>').join('')
+        +'<option value="__novo__"'+(abertos.length?'':' selected')+'>+ Criar um novo acerto</option></select>')
+      +'<div id="ac-q-novo" style="display:'+(abertos.length?'none':'block')+'"><div class="field-row"><div class="field-group"><div class="field-label">Número do novo acerto</div><input class="field-input" id="ac-q-novonum" inputmode="numeric" value="'+prox+'"></div>'
+      +'<div class="field-group"><div class="field-label">Início</div><input class="field-input" type="date" id="ac-q-novodata" value="'+_acHoje()+'"></div></div></div>'
+    +'</div>'
     +_acCampo('Observação (opcional)','<input class="field-input" id="ac-q-obs" placeholder="Ex.: pix, dinheiro...">')
     +_acBtns({ok:'Registrar quitação'}));
+  const modo=()=>_acRadio(m.box,'ac-q-modo')||'pagamento';
+  const atualizaModo=()=>{
+    const tr=modo()==='transferir';
+    m.q('#ac-q-pag').style.display=tr?'none':'block';
+    m.q('#ac-q-tr').style.display=tr?'block':'none';
+    m.q('#ac-q-rotdata').textContent=tr?'Data da transferência':'Data do pagamento';
+    m.q('[data-ac="ok"]').textContent=tr?'Transferir saldo':'Registrar quitação';
+  };
+  m.box.querySelectorAll('input[name="ac-q-modo"]').forEach(r=>{r.onchange=atualizaModo;});
+  m.q('#ac-q-dest').onchange=()=>{m.q('#ac-q-novo').style.display=m.q('#ac-q-dest').value==='__novo__'?'block':'none';};
   m.q('[data-ac="cancelar"]').onclick=m.fechar;
   m.q('[data-ac="ok"]').onclick=async function(){
-    const btn=this,data=m.q('#ac-q-data').value,valor=_acR2(_acNum(m.q('#ac-q-valor').value)),obs=m.q('#ac-q-obs').value.trim();
+    const btn=this,tr=modo()==='transferir';
+    const rot=tr?'Transferir saldo':'Registrar quitação';
+    const data=m.q('#ac-q-data').value,obs=m.q('#ac-q-obs').value.trim();
     if(!data){toast('Informe a data',true);return;}
-    if(!(valor>0)){toast('Informe um valor maior que zero',true);return;}
-    const atual=acertoQuitInfo(acertosC.find(x=>_eqId(x.id,a.id)));
-    if(valor>atual.restante+0.004){toast('O valor passa do que falta quitar ('+_acFmt(atual.restante)+')',true);return;}
-    btn.disabled=true;btn.textContent='Gravando...';
-    const r=await supa.post('acerto_quitacoes',{acerto_id:a.id,data,valor,obs:obs||null,cancelado:false,criado_por:_acUsuario()});
-    if(!r||!r[0]){toast('Não foi possível registrar a quitação. Nada foi alterado.',true);btn.disabled=false;btn.textContent='Registrar quitação';return;}
-    acertoQuitC.push(r[0]);m.fechar();toast('Quitação registrada');_acRender();
+    const a2=acertosC.find(x=>_eqId(x.id,a.id));
+    const atual=acertoQuitInfo(a2);   // recalcula na hora do clique
+    if(!tr){
+      const valor=_acR2(_acNum(m.q('#ac-q-valor').value));
+      if(!(valor>0)){toast('Informe um valor maior que zero',true);return;}
+      if(valor>atual.restante+0.004){toast('O valor passa do que falta quitar ('+_acFmt(atual.restante)+')',true);return;}
+      btn.disabled=true;btn.textContent='Gravando...';
+      const r=await supa.post('acerto_quitacoes',{acerto_id:a.id,data,valor,obs:obs||null,cancelado:false,criado_por:_acUsuario()});
+      if(!r||!r[0]){toast('Não foi possível registrar a quitação. Nada foi alterado.',true);btn.disabled=false;btn.textContent=rot;return;}
+      acertoQuitC.push(r[0]);m.fechar();toast('Quitação registrada');_acRender();return;
+    }
+    // ── Transferência do saldo restante para outro acerto ──
+    if(atual.restante<=0.004){toast('Este acerto não tem mais saldo a quitar.',true);return;}
+    const valor=atual.restante,sel=m.q('#ac-q-dest').value;
+    if(!sel){toast('Escolha o acerto que vai receber o saldo',true);return;}
+    let destA=null,novoNum=null,novoData=null;
+    if(sel==='__novo__'){
+      novoNum=parseInt(m.q('#ac-q-novonum').value);novoData=m.q('#ac-q-novodata').value;
+      if(!novoNum||novoNum<1){toast('Informe o número do novo acerto',true);return;}
+      if(!novoData){toast('Informe a data de início do novo acerto',true);return;}
+      if(acertosC.some(x=>x.numero===novoNum)){toast('Já existe o Acerto '+novoNum+'. Escolha outro número.',true);return;}
+    }else{
+      destA=acertosC.find(x=>_eqId(x.id,sel));
+      if(!destA||destA.status!=='aberto'){toast('O acerto escolhido não está mais aberto. Escolha outro.',true);return;}
+    }
+    btn.disabled=true;btn.textContent='Transferindo...';
+    const falha=(msg)=>{toast(msg,true);btn.disabled=false;btn.textContent=rot;};
+    let criouNovo=false;
+    if(!destA){
+      const r0=await supa.post('acertos',{numero:novoNum,titulo:null,data_inicio:novoData,status:'aberto',criado_por:_acUsuario()});
+      if(!r0||!r0[0]){falha('Não foi possível criar o novo acerto. Nada foi alterado.');return;}
+      destA=r0[0];acertosC.push(destA);criouNovo=true;await _acEvento(destA.id,'aberto',null);
+    }
+    const aviso0=criouNovo?' O Acerto '+destA.numero+' foi criado (vazio).':'';
+    // 1) lançamento no acerto de destino
+    const lado=atual.saldo>0?'haver':'deve';   // saldo > 0: o crédito é do Gabriel (HAVER); saldo < 0: crédito do Alaor (DEVE)
+    const rl=await supa.post('acerto_lancamentos',{acerto_id:destA.id,data,descricao:'Saldo do acerto '+a.numero,valor,lado,tipo:'profissional',origem:'saldo_acerto',origem_id:a.id,origem_valor:valor,criado_por:_acUsuario(),cancelado:false});
+    if(!rl||!rl[0]){falha('Não foi possível lançar o saldo no Acerto '+destA.numero+'. Nada foi quitado.'+aviso0+' (Se é a primeira vez, rode o SQL acertos_2_transferir_saldo.sql no Supabase.)');return;}
+    const lanc=rl[0];
+    // 2) quitação no acerto de origem, ligada ao lançamento
+    const rq=await supa.post('acerto_quitacoes',{acerto_id:a.id,data,valor,obs:obs||null,cancelado:false,criado_por:_acUsuario(),destino_acerto_id:destA.id,destino_lancamento_id:lanc.id});
+    if(!rq||!rq[0]){
+      // desfaz o lançamento recém-criado (apaga; se o banco não deixar, cancela com motivo)
+      const del=await supa.query('DELETE','acerto_lancamentos?id=eq.'+lanc.id,null,{'Prefer':'return=representation'});
+      if(!del||!del.length){
+        const cb={cancelado:true,motivo_cancelamento:'Transferência não concluída (falha ao gravar a quitação)',cancelado_por:_acUsuario(),cancelado_em:new Date().toISOString()};
+        const rc=await _acPatch('acerto_lancamentos?id=eq.'+lanc.id,cb);
+        if(rc&&rc.length)acertoLancC.push({...lanc,...cb});
+      }
+      falha('Não foi possível registrar a quitação. A transferência foi desfeita; nada foi quitado.'+aviso0);return;
+    }
+    acertoLancC.push(lanc);acertoQuitC.push(rq[0]);
+    m.fechar();toast('Saldo de '+_acFmt(valor)+' transferido para o Acerto '+destA.numero+'. Acerto '+a.numero+' quitado.');_acRender();
   };
 }
 function _acReabrir(a){
@@ -6783,6 +7461,7 @@ function _acReabrir(a){
   const temQuit=_acQuits(a.id).length>0;
   const m=_acModal('Reabrir Acerto '+a.numero+'?',
     '<div style="font-size:13px;margin-bottom:8px">O acerto volta a ficar aberto e aceita novos lançamentos. O saldo congelado é descartado e será recalculado quando você fechar de novo.</div>'
+    +(_acTransfTotal(a.id)>0.004?'<div style="font-size:12px;background:var(--amber-pale);color:var(--amber);border-radius:8px;padding:8px 10px;margin-bottom:8px">⚠ Parte do saldo (<b>'+_acFmt(_acTransfTotal(a.id))+'</b>) foi transferida para outro acerto. Se o saldo deste acerto mudar, a transferência NÃO muda sozinha: cancele-a antes (na quitação) para refazer.</div>':'')
     +(temQuit?'<div style="font-size:12px;background:var(--amber-pale);color:var(--amber);border-radius:8px;padding:8px 10px;margin-bottom:8px">⚠ Este acerto já tem quitações. Elas serão mantidas; se o novo saldo ficar menor que o já pago, aparecerá "pago a mais".</div>':'')
     +_acCampo('Motivo (opcional)','<input class="field-input" id="ac-r-mot" placeholder="Ex.: faltou lançar a ração">')+_acBtns({ok:'Reabrir acerto'}));
   m.q('[data-ac="cancelar"]').onclick=m.fechar;
@@ -9668,11 +10347,15 @@ function abrirCCMes(gid,loteId,ano,mes){
       }
       return 0;
     }
-    for(let d=1;d<=diasDoMes;d++){
+    // Mês em andamento: só conta os dias até hoje (antes somava o mês inteiro, inclusive dias futuros, e dividia por ovos só até hoje)
+    const _hj=_mHoje();
+    const parcial=_hj.slice(0,7)===ano+'-'+String(mes).padStart(2,'0')&&parseInt(_hj.slice(8,10))<diasDoMes;
+    const diasUsados=parcial?parseInt(_hj.slice(8,10)):diasDoMes;
+    for(let d=1;d<=diasUsados;d++){
       const ds=ano+'-'+String(mes).padStart(2,'0')+'-'+String(d).padStart(2,'0');
       consumoTotalMes+=getConsumoMesDia(ds);
     }
-    const consumoMedioDia=diasDoMes>0?consumoTotalMes/diasDoMes:0;
+    const consumoMedioDia=diasUsados>0?consumoTotalMes/diasUsados:0;
 
     // Media de galinhas do mes
     const galinhasDias=regsMes.map(r=>parseFloat(r.aves_no_dia||r.aves_restantes||0)).filter(v=>v>0);
@@ -9688,11 +10371,17 @@ function abrirCCMes(gid,loteId,ano,mes){
     if(totalKgFabs>0){
       const custoTotalFabs=fabsMes.reduce((a,f)=>a+(parseFloat(f.valor_mistura||0)*parseFloat(f.num_misturas||1)),0);
       custoMedioKg=custoTotalFabs/totalKgFabs;
+    }else if(parcial){   // ainda sem fabricação neste mês: usa o R$/kg da última fabricação anterior
+      const ant=fabs.filter(f=>f.data_fabricacao<=_hj&&parseFloat(f.peso_total_kg)>0).pop();
+      if(ant)custoMedioKg=(parseFloat(ant.valor_mistura||0)*parseFloat(ant.num_misturas||1))/parseFloat(ant.peso_total_kg);
     }
+    // Mês em andamento: o custo de ração por ovo usa o CONSUMO estimado até hoje × R$/kg (e não tudo que foi fabricado no mês, que seria dividido só pelos ovos de até hoje)
+    const racaoParcial=parcial&&consumoTotalMes>0&&custoMedioKg>0;
+    const racaoBase=racaoParcial?consumoTotalMes*custoMedioKg:racaoTotal;
 
     // Valor de racao/galinha = (consumo_medio_dia_kg * dias_mes * custo_medio_kg) / media_galinhas
     const valorRacaoGalinha=mediaGalinhas>0&&custoMedioKg>0
-      ?(consumoMedioDia*diasDoMes*custoMedioKg)/mediaGalinhas
+      ?(consumoMedioDia*diasUsados*custoMedioKg)/mediaGalinhas
       :null;
 
     // Custos base para custo/ovo
@@ -9704,7 +10393,7 @@ function abrirCCMes(gid,loteId,ano,mes){
     const salRef=salPrevMes>0?salarioPorOvoRef(gid,loteId,ano,mes):null;
     const salPorOvo=salRef?salRef.porOvo:(totalOvosMes>0?salTotal/totalOvosMes:0);
     const custoOvo=totalOvosMes>0&&consumoTotalMes>0
-      ?(despDiretasTotal+racaoTotal)/totalOvosMes+salPorOvo+embPorCaixa/360
+      ?(despDiretasTotal+racaoBase)/totalOvosMes+salPorOvo+embPorCaixa/360
       :null;
     const custoCaixa=custoOvo!=null?custoOvo*360:null;
 
@@ -9727,7 +10416,7 @@ function abrirCCMes(gid,loteId,ano,mes){
     let fatiasHtml='';
     if(totalOvosMes>0){
       const porCx=v=>v/totalOvosMes*360;
-      const comp=[['Ração',porCx(racaoTotal),'#2F6DB5'],['Salários'+(salRef?' (fixo de '+MESES_CC[salRef.mes-1].slice(0,3).toLowerCase()+'/'+salRef.ano+')':(salPrevMes>0?' (inclui previsão)':'')),salPorOvo*360,'#D1495B'],['Despesas diretas',porCx(despDiretasTotal),'#E9A23B'],['Embalagem',embPorCaixa,'#2D6A4F']].filter(c=>c[1]>0.000001);
+      const comp=[['Ração'+(racaoParcial?' (consumo até hoje)':''),porCx(racaoBase),'#2F6DB5'],['Salários'+(salRef?' (fixo de '+MESES_CC[salRef.mes-1].slice(0,3).toLowerCase()+'/'+salRef.ano+')':(salPrevMes>0?' (inclui previsão)':'')),salPorOvo*360,'#D1495B'],['Despesas diretas',porCx(despDiretasTotal),'#E9A23B'],['Embalagem',embPorCaixa,'#2D6A4F']].filter(c=>c[1]>0.000001);
       const totComp=comp.reduce((a,c)=>a+c[1],0);
       if(totComp>0){
         let ang=-Math.PI/2;const R=70,C=80;
@@ -9763,7 +10452,7 @@ function abrirCCMes(gid,loteId,ano,mes){
         +tiposHtml+'</div>':'')
         // Consumo de racao
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
-        +'<span style="font-size:13px;color:var(--muted)">Consumo total de ração</span>'
+        +'<span style="font-size:13px;color:var(--muted)">Consumo total de ração'+(parcial?' (até hoje)':'')+'</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+fmt(consumoTotalMes,1)+' kg</span></div>'
         // Racao/galinha/dia
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
@@ -9771,7 +10460,7 @@ function abrirCCMes(gid,loteId,ano,mes){
         +'<span style="font-family:var(--mono);font-weight:600">'+(mediaGalinhas>0&&consumoMedioDia>0?fmt(consumoMedioDia/mediaGalinhas*1000,1)+' g':'—')+'</span></div>'
         // Valor racao/galinha
         +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">'
-        +'<span style="font-size:13px;color:var(--muted)">Valor de ração / galinha (mês)</span>'
+        +'<span style="font-size:13px;color:var(--muted)">Valor de ração / galinha ('+(parcial?'até hoje':'mês')+')</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+fmtR(valorRacaoGalinha)+'</span></div>'
         +fatiasHtml
         // Custo/ovo
@@ -9782,7 +10471,7 @@ function abrirCCMes(gid,loteId,ano,mes){
         +'<div style="display:flex;justify-content:space-between;padding:6px 0">'
         +'<span style="font-size:13px;color:var(--muted)">Custo de uma caixa (360 ovos)</span>'
         +'<span style="font-family:var(--mono);font-weight:600">'+fmtR(custoCaixa)+'</span></div>'
-        +'<div style="font-size:10px;font-family:var(--mono);color:var(--muted);margin-top:4px">Base: despesas diretas + ração + salários (por ovo produzido'+(salRef?'; salário fixo por ovo de '+MESES_CC[salRef.mes-1].slice(0,3).toLowerCase()+'/'+salRef.ano+' — R$ '+salRef.porOvo.toLocaleString('pt-BR',{minimumFractionDigits:4,maximumFractionDigits:4})+'/ovo, para o começo do mês não inflar a caixa':'')+') + embalagem (custo real por caixa embalada). Média: '+Math.round(mediaGalinhas).toLocaleString('pt-BR')+' galinhas · R$ '+fmt(custoMedioKg)+'/kg ração</div>'
+        +'<div style="font-size:10px;font-family:var(--mono);color:var(--muted);margin-top:4px">Base: despesas diretas + ração + salários (por ovo produzido'+(salRef?'; salário fixo por ovo de '+MESES_CC[salRef.mes-1].slice(0,3).toLowerCase()+'/'+salRef.ano+' — R$ '+salRef.porOvo.toLocaleString('pt-BR',{minimumFractionDigits:4,maximumFractionDigits:4})+'/ovo, para o começo do mês não inflar a caixa':'')+(racaoParcial?'; mês em andamento: ração = consumo estimado até hoje ('+fmt(consumoTotalMes,1)+' kg), não o total fabricado no mês':'')+') + embalagem (custo real por caixa embalada). Média: '+Math.round(mediaGalinhas).toLocaleString('pt-BR')+' galinhas · R$ '+fmt(custoMedioKg)+'/kg ração</div>'
         +'</div>'
         :'<div style="font-size:13px;color:var(--muted)">Não há dados suficientes para mostrar métricas para este mês.</div>'
       );
