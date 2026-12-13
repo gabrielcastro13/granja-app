@@ -1097,7 +1097,9 @@ const supa={
     try{return await supa._queryRaw(method,path,body,extraHeaders);}
     finally{_atu.esc--;_atu.ultEsc=Date.now();}
   },
+  _ult:{rede:false,msg:''},   // resultado da última chamada: rede=true quando nem chegou ao servidor (sem internet/sinal)
   async _queryRaw(method,path,body,extraHeaders){
+    supa._ult={rede:false,msg:''};
     try{
       const usuarioNome=(typeof currentUser!=='undefined'&&currentUser)?(currentUser.adm?'ADM':currentUser.nome||'Desconhecido'):'Desconhecido';
       const headers={'apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY,'Content-Type':'application/json','Prefer':method==='POST'?'return=representation':'','x-usuario-nome':encodeURIComponent(usuarioNome),...(extraHeaders||{})};
@@ -1108,6 +1110,7 @@ const supa={
       if(!res.ok){
         let msg=text;
         try{const j=JSON.parse(text);msg=j.message||j.hint||j.details||text;}catch(e){}
+        supa._ult={rede:false,msg:String(msg).slice(0,120)};
         console.error('Supabase error ['+method+' '+path+']:',msg);
         if(!msg.includes('does not exist')&&!((path.indexOf('mudas')===0||path.indexOf('fiscal_')===0)&&msg.includes('schema cache')))toast('Erro Supabase: '+msg.slice(0,80),true);
         return null;
@@ -1115,6 +1118,7 @@ const supa={
       return text?JSON.parse(text):[];
     }catch(e){
       console.error('Fetch error:',e.message||e);
+      supa._ult={rede:true,msg:String(e&&e.message||e)};
       return null;
     }
   },
@@ -1159,6 +1163,13 @@ const GALPOES=[{id:'g1',nome:'Galpão 1',cap:4100},{id:'g2',nome:'Galpão 2',cap
 const COLAB=['Lena','Lene','Diego','Gil'];
 const PENTE=30;
 const LS={get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d;}catch{return d;}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch(e){if(e.name==='QuotaExceededError')console.warn('LS quota exceeded for key:',k);}}};
+// Armazenamento maior (IndexedDB) para cópias de dados usadas sem internet. Se o navegador não permitir, tudo continua funcionando só online.
+const IDBKV={
+  _db:null,
+  open(){return new Promise(res=>{try{if(this._db)return res(this._db);const rq=indexedDB.open('smarteggs',1);rq.onupgradeneeded=()=>{rq.result.createObjectStore('kv');};rq.onsuccess=()=>{this._db=rq.result;res(this._db);};rq.onerror=()=>res(null);rq.onblocked=()=>res(null);}catch(e){res(null);}});},
+  async get(k){const db=await this.open();if(!db)return null;return new Promise(res=>{try{const rq=db.transaction('kv','readonly').objectStore('kv').get(k);rq.onsuccess=()=>res(rq.result===undefined?null:rq.result);rq.onerror=()=>res(null);}catch(e){res(null);}});},
+  async set(k,v){const db=await this.open();if(!db)return false;return new Promise(res=>{try{const tx=db.transaction('kv','readwrite');tx.objectStore('kv').put(v,k);tx.oncomplete=()=>res(true);tx.onerror=()=>res(false);tx.onabort=()=>res(false);}catch(e){res(false);}});}
+};
 let avesReais=LS.get('g_aves',{g1:4100,g2:4500,g3:4000,pb:5000});
 let histCache=[]; // sempre carrega do banco, nao do LS (muito grande)
 let pendQ=LS.get('g_pend',[]);
@@ -1175,7 +1186,7 @@ function setSS(s){
   else{dot.className='sync-dot syncing';lbl.textContent='sincronizando...';}
 }
 // Mensagem do aviso de conexão: diz quantos lançamentos estão guardados no aparelho esperando a internet
-function _pendTotal(){return (pendQ?pendQ.length:0)+(typeof assinQ!=='undefined'&&assinQ?assinQ.length:0);}
+function _pendTotal(){return (pendQ?pendQ.length:0)+(typeof assinQ!=='undefined'&&assinQ?assinQ.length:0)+(typeof ovQ!=='undefined'&&ovQ?ovQ.length:0);}
 function _offlineMsg(){
   const n=_pendTotal();
   if(!navigator.onLine)return 'Sem conexão — '+(n?n+' lançamento(s) guardado(s) no aparelho, aguardando a internet':'o que você registrar fica salvo no aparelho e é enviado quando a internet voltar');
@@ -1199,19 +1210,121 @@ async function _recuperarDados(){
   }else setSS(navigator.onLine?'online':'offline');
 }
 
+function _pendSalvar(){try{localStorage.setItem('g_pend',JSON.stringify(pendQ));return true;}catch(e){return false;}}
+// Cópia do histórico de postura (últimos SNAP_MESES meses) para consultar e lançar dias que faltam sem internet
+const SNAP_MESES=3;
+let _snapTimer=null;
+function _snapAgendar(){clearTimeout(_snapTimer);_snapTimer=setTimeout(_snapSalvar,2500);}
+async function _snapSalvar(){
+  if(!navigator.onLine||!window._histOk||!window._dadosOk)return;
+  const lim=new Date();lim.setDate(1);lim.setMonth(lim.getMonth()-SNAP_MESES);lim.setHours(0,0,0,0);
+  const lista=histCache.filter(r=>!pendQ.some(p=>p.id===r.id)&&parseDateBR(r.data_registro)>=lim);
+  if(lista.length)await IDBKV.set('snap_hist',{em:new Date().toISOString(),meses:SNAP_MESES,hist:lista});
+  // Dados de apoio para registrar venda sem internet
+  if(!window._pesadosOk)return;
+  const l120=new Date();l120.setDate(l120.getDate()-120);const iso120=l120.toISOString().slice(0,10);
+  const empVend=new Set();entrepostoEmpenhoC.forEach(e=>{if(e.venda_id!=null)empVend.add(String(e.venda_id));});
+  const vend=vendasC.filter(v=>String(v.data_venda||'').slice(0,10)>=iso120||empVend.has(String(v.id)));
+  const vids=new Set(vend.map(v=>String(v.id)));
+  const emp=entrepostoEmpenhoC.filter(e=>empSaldo(e)>0.0001||String(e.data||'').slice(0,10)>=iso120);
+  const eids=new Set(emp.map(e=>String(e.id)));
+  await IDBKV.set('snap_ref',{em:new Date().toISOString(),produtos:produtosC,clientes:clientesC,vendas:vend,
+    itens:vendasItensC.filter(i=>vids.has(String(i.venda_id))),proc:vendaProcedenciaC.filter(p=>vids.has(String(p.venda_id))),
+    pags:vendasPagamentosC.filter(p=>vids.has(String(p.venda_id))),assin:(vendaAssinaturasC||[]).filter(a=>vids.has(String(a.venda_id))),
+    emp,vinc:empenhoVinculosC.filter(v=>!v._ov&&eids.has(String(v.empenho_id))),precos:(window._precosRef&&window._precosRef.mapa)||{}});
+}
+async function _snapRestaurar(){
+  if(window._histOk)return false;
+  const sn=await IDBKV.get('snap_hist')||{hist:[],em:null};
+  if(!Array.isArray(sn.hist))return false;
+  histCache=sn.hist.slice();
+  pendQ.forEach(p=>{if(!histCache.some(r=>r.id===p.id))histCache.unshift(p);});
+  window._snapHist=true;window._snapEm=sn.em;window._snapMeses=sn.meses||SNAP_MESES;
+  const rf=await IDBKV.get('snap_ref');
+  if(rf&&Array.isArray(rf.vendas)){
+    produtosC=rf.produtos||produtosC;clientesC=rf.clientes||clientesC;vendasC=rf.vendas;vendasItensC=rf.itens||[];vendaProcedenciaC=rf.proc||[];
+    vendasPagamentosC=rf.pags||[];vendaAssinaturasC=rf.assin||[];entrepostoEmpenhoC=rf.emp||[];empenhoVinculosC=rf.vinc||[];
+    if(window._precosRef&&rf.precos)window._precosRef.mapa=rf.precos;
+    _ovAplicarProvisorios();window._snapRef=true;window._snapRefEm=rf.em;
+  }
+  return true;
+}
+// Registros feitos sem internet para um dia que JÁ tinha registro no servidor: nunca sobrescrevem; ficam aqui para você decidir
+let conflitosQ=LS.get('g_conflitos',[]);
+function _conflitosSalvar(){try{localStorage.setItem('g_conflitos',JSON.stringify(conflitosQ));return true;}catch(e){return false;}}
+async function _conflitoRegistrar(r){
+  const srv=await supa.get('registros?galpao_id=eq.'+encodeURIComponent(r.galpao_id)+'&data_registro=eq.'+encodeURIComponent(r.data_registro));
+  if(srv===null)return 'adiar';                                   // sem resposta agora: continua na fila e tenta de novo
+  const igual=srv.find(x=>String(x.id)===String(r.id));
+  if(igual)return 'proprio';                                      // o envio original chegou, só a resposta se perdeu
+  conflitosQ.push({uid:'c'+r.id,rec:r,servidor:srv[0]||null,em:new Date().toISOString()});_conflitosSalvar();
+  return 'conflito';
+}
+function conflitosHtml(){
+  if(!conflitosQ.length)return '';
+  const f=(x)=>x?(parseInt(x.total_pentes||0)+' pentes · '+parseInt(x.mortes||0)+' mortes'+(x.causa_morte?' · '+x.causa_morte:'')+(x.obs?' · '+x.obs:'')):'(não encontrado)';
+  return '<div class="form-card" style="border:1.5px solid var(--amber);background:var(--amber-pale)">'
+    +'<div style="font-weight:600;color:var(--amber);margin-bottom:6px">Registros feitos sem internet que precisam de decisão ('+conflitosQ.length+')</div>'
+    +'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Esses dias já tinham registro no servidor. Nada foi sobrescrito. Escolha o que vale.</div>'
+    +conflitosQ.map(c=>'<div style="background:var(--card);border-radius:10px;padding:10px;margin-bottom:8px;font-size:12px">'
+      +'<div style="font-weight:600">'+(c.rec.galpao_nome||c.rec.galpao_id)+' · '+c.rec.data_registro+'</div>'
+      +'<div style="font-family:var(--mono);margin:4px 0">Feito sem internet: '+f(c.rec)+'</div>'
+      +'<div style="font-family:var(--mono);margin-bottom:8px">No servidor: '+f(c.servidor)+'</div>'
+      +'<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="g-btn" onclick="conflitoAplicar(\''+c.uid+'\')">Usar o que fiz sem internet</button>'
+      +'<button class="g-btn" onclick="conflitoDescartar(\''+c.uid+'\')">Manter o do servidor</button></div></div>').join('')
+    +'</div>';
+}
+async function conflitoAplicar(uid){
+  const c=conflitosQ.find(x=>x.uid===uid);if(!c)return;
+  if(!navigator.onLine){toast('Precisa de internet para aplicar.',true);return;}
+  let srv=c.servidor;
+  if(!srv||!srv.id){const r=await supa.get('registros?galpao_id=eq.'+encodeURIComponent(c.rec.galpao_id)+'&data_registro=eq.'+encodeURIComponent(c.rec.data_registro));srv=r&&r[0];}
+  if(!srv||!srv.id){toast('Não encontrei o registro no servidor. Tente de novo.',true);return;}
+  if(!confirm('Substituir o registro do servidor ('+c.rec.data_registro+') pelo que foi feito sem internet?'))return;
+  const ok=await supa.patch('registros?id=eq.'+srv.id,{total_pentes:c.rec.total_pentes,total_ovos:c.rec.total_ovos,mortes:c.rec.mortes,causa_morte:c.rec.causa_morte||'',obs:c.rec.obs||'',editado_em:new Date().toISOString()});
+  if(ok===null){toast('Não foi possível aplicar. Nada foi alterado.',true);return;}
+  histCache=histCache.filter(x=>x.id!==c.rec.id).map(x=>x.id===srv.id?{...x,total_pentes:c.rec.total_pentes,total_ovos:c.rec.total_ovos,mortes:c.rec.mortes,causa_morte:c.rec.causa_morte||'',obs:c.rec.obs||''}:x);
+  conflitosQ=conflitosQ.filter(x=>x.uid!==uid);_conflitosSalvar();
+  toast('Registro atualizado. Recalculando dias seguintes...');
+  await recalcularCascataAves(c.rec.galpao_id,srv.lote_id||c.rec.lote_id||null,c.rec.data_registro);
+  _snapAgendar();
+  try{if(window._posturaSubTab==='historico')renderHist();}catch(e){}
+}
+function conflitoDescartar(uid){
+  const c=conflitosQ.find(x=>x.uid===uid);if(!c)return;
+  if(!confirm('Manter o registro do servidor e descartar o que foi feito sem internet?'))return;
+  histCache=histCache.filter(x=>x.id!==c.rec.id);
+  conflitosQ=conflitosQ.filter(x=>x.uid!==uid);_conflitosSalvar();
+  toast('Descartado. Vale o registro do servidor.');
+  try{if(window._posturaSubTab==='historico')renderHist();}catch(e){}
+}
 async function flushQ(){
   try{await flushAssinaturas();}catch(e){console.error('flushAssinaturas',e);}   // assinaturas de retirada coletadas sem internet
-  if(!pendQ.length){setSS(assinQ.length?'offline':'online');return;}
-  let ok=0;const conflitos=[];
+  try{await ovFlush();}catch(e){console.error('ovFlush',e);}   // vendas feitas sem internet
+  if(!pendQ.length){setSS(_pendTotal()?'offline':'online');return;}
+  let ok=0;const conflitos=[],cascatas=[];
   for(const r of[...pendQ]){
     const pr=await _postRegistro(r);
-    // 'conflito' = esse dia já está gravado (o envio original chegou ao servidor, só a resposta se perdeu): descarta da fila, sem duplicar
-    if(pr.status==='ok'||pr.status==='conflito'){pendQ=pendQ.filter(p=>p.id!==r.id);if(pr.status==='ok')ok++;else conflitos.push(r);}
+    if(pr.status==='ok'){
+      pendQ=pendQ.filter(p=>p.id!==r.id);ok++;
+      const srv=pr.data&&pr.data[0];if(srv)histCache=histCache.map(x=>x.id===r.id?srv:x);   // o registro local passa a ser o do servidor
+      if(r._cascata)cascatas.push(r);
+    }else if(pr.status==='conflito'){
+      // O dia já está gravado. Se for o próprio envio (resposta perdida), só sai da fila; se for outro registro, NÃO sobrescreve: vai para a lista de decisão
+      const d=await _conflitoRegistrar(r);
+      if(d==='proprio'){pendQ=pendQ.filter(p=>p.id!==r.id);}
+      else if(d==='conflito'){pendQ=pendQ.filter(p=>p.id!==r.id);conflitos.push(r);}
+    }
   }
-  LS.set('g_pend',pendQ);
-  // Registro feito sem internet para um dia que já existia no banco: não duplica nem sobrescreve; avisa para conferir
-  if(conflitos.length)toast(conflitos.length+' registro(s) feito(s) sem internet NÃO foram enviados porque o dia já estava registrado ('+conflitos.map(c=>(c.galpao_id||'').toUpperCase()+' '+c.data_registro).join(', ')+'). Confira no Histórico.',true);
-  if(!pendQ.length){setSS(assinQ.length?'offline':'online');if(ok>0)toast(ok+' registro(s) sincronizado(s)');}else setSS('offline');
+  _pendSalvar();
+  if(conflitos.length)toast(conflitos.length+' registro(s) feito(s) sem internet NÃO foram aplicados porque o dia já estava registrado. Veja em Postura › Histórico e decida.',true);
+  // Registros lançados pelo histórico (dias que faltavam): recalcula a contagem de aves dos dias seguintes
+  const jaCasc=new Set();
+  for(const r of cascatas){const k=r.galpao_id+'|'+(r.lote_id||'');if(jaCasc.has(k))continue;jaCasc.add(k);
+    const primeira=cascatas.filter(x=>x.galpao_id===r.galpao_id&&(x.lote_id||'')===(r.lote_id||'')).map(x=>x.data_registro).sort((a,b)=>parseDateBR(a)-parseDateBR(b))[0];
+    try{await recalcularCascataAves(r.galpao_id,r.lote_id||null,primeira);}catch(e){console.error('cascata',e);}}
+  if(ok||conflitos.length){_snapAgendar();try{if(window._posturaSubTab==='historico'&&window._activeTab==='postura')renderHist();}catch(e){}}
+  if(!pendQ.length){setSS(_pendTotal()?'offline':'online');if(ok>0)toast(ok+' registro(s) sincronizado(s)');}else setSS('offline');
 }
 
 // =============================================
@@ -1277,7 +1390,7 @@ const ATU_GRUPOS={
     cur:()=>histCache.filter(h=>!pendQ.some(p=>p.id===h.id)),
     set:r=>{   // o que ainda está na fila de envio (sem internet) continua aparecendo; se o servidor já tem o mesmo galpão+dia, vale o do servidor
       const pend=pendQ.filter(p=>!r.some(x=>x.galpao_id===p.galpao_id&&x.data_registro===p.data_registro));
-      histCache=pend.concat(r);}}])
+      histCache=pend.concat(r);window._histOk=true;_snapAgendar();}}])
 };
 ATU_GRUPOS.fiscal=()=>(!_ctbPode()||_fiscalSql===false)?Promise.resolve({falhou:false,mudou:false,aplicar:()=>{}}):_atuBaixar([{p:'fiscal_emitentes?order=nome.asc',cur:()=>fiscalEmitentesC,set:r=>{fiscalEmitentesC=r;}}]);
 ATU_GRUPOS.visitas=()=>(!_fisPode()||_visSql===false)?Promise.resolve({falhou:false,mudou:false,aplicar:()=>{}}):_atuBaixar([{p:'visitas_sanitarias',f:async()=>await supa.getAll('visitas_sanitarias?select='+VIS_COLS+'&cancelada=eq.false&order=data.desc,id.desc',true),cur:()=>visitasC,set:r=>{visitasC=r;}}]);
@@ -1431,6 +1544,7 @@ async function init(){
   // DOM-dependent calls moved to renderRegistrar()
   // date field set in renderRegistrar template
   if(!isOnline){
+    await _snapRestaurar();
     setSS('offline');
     buildTabsForUser();
     renderPosturaTab('registrar');renderAlerts();
@@ -1444,6 +1558,7 @@ async function init(){
       console.error('loadAll error:',e);
       setSS('online');
     }
+    if(!window._dadosOk)await _snapRestaurar();   // sinal fraco: usa a cópia guardada
     buildTabsForUser();
     renderPosturaTab(window._posturaSubTab||'registrar');renderAlerts();
     verificarRetiradaViaLink();
@@ -1508,7 +1623,7 @@ async function loadAll(){
   if(vends!==null&&prods!==null)window._dadosOk=true;   // dados principais baixados: as telas já podem ser usadas
   carregarLinhagens().then(()=>{if(window._activeTab==='postura'&&window._posturaSubTab==='linhagens')renderLinhagens();if(typeof renderInicioDesempenho==='function')renderInicioDesempenho();});   // linhagens (se as tabelas não existirem, o lote continua com texto livre)
   if(_ctbPode())carregarFiscal().then(()=>{if(window._activeTab==='contabil')renderContabil();});   // NF-e: emitentes (se o SQL não rodou, só mostra o aviso na aba Contábil)
-  _empOrigVerificar();if(_fisPode())carregarVisitas().then(()=>{if(window._activeTab==='fiscalizacao')renderFiscalizacao();});   // visitas sanitárias (se a tabela não existir, só mostra o aviso na aba)
+  _empOrigVerificar();_ovVerificar();if(_fisPode())carregarVisitas().then(()=>{if(window._activeTab==='fiscalizacao')renderFiscalizacao();});   // visitas sanitárias (se a tabela não existir, só mostra o aviso na aba)
   carregarAssinaturas();   // assinaturas de retirada (se a tabela não existir, só esconde o recurso)
   carregarFolha();   // folha de pagamento (tabelas novas; se não existirem, só desliga a tela nova)
   if(perms){perms.forEach(p=>{if(!nivelPermissoes[p.nivel])nivelPermissoes[p.nivel]={};nivelPermissoes[p.nivel][p.aba]=p.permitido;});_permsSalvar();}
@@ -1534,8 +1649,10 @@ async function _carregarDadosPesadosBackground(){
       supa.getAll('registros?order=created_at.desc'),
       supa.getAll('entreposto_empenho?order=data.desc'),
     ]);
-    if(hist!==null)histCache=hist;
+    if(hist!==null){histCache=hist;window._histOk=true;window._snapHist=false;}
     if(ente_db!==null)entrepostoEmpenhoC=ente_db;
+    if(hist!==null&&ente_db!==null)window._pesadosOk=true;   // histórico e empenhos baixados: já dá para concluir vendas feitas sem internet
+    _snapAgendar();
 
     // Atualizar telas que dependem desses dados, se estiverem abertas
     const tabAtiva=window._activeTab||primeiraAbaDisponivel();
@@ -1553,7 +1670,8 @@ async function _carregarDadosPesadosBackground(){
     console.error('Erro ao carregar dados em background:',e);
   }finally{
     if(ssLbl)ssLbl.textContent=ssOrig;
-    setSS('online');
+    if(window._pesadosOk){_ovAplicarProvisorios();ovFlush();}
+    setSS(window._dadosOk?'online':'offline');
     const _t=Date.now();ATU_TODOS.forEach(g=>{_atu.ts[g]=_t;});_atu.ultimo=new Date();window._atuPronto=true;_atuUI(false);
   }
 }
@@ -2571,8 +2689,9 @@ async function _postRegistroRaw(rec){
   try{
     const usuarioNome=(typeof currentUser!=='undefined'&&currentUser)?(currentUser.adm?'ADM':currentUser.nome||'Desconhecido'):'Desconhecido';
     const headers={'apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY,'Content-Type':'application/json','Prefer':'return=representation','x-usuario-nome':encodeURIComponent(usuarioNome)};
+    const corpoReg={...rec};Object.keys(corpoReg).forEach(k=>{if(k[0]==='_')delete corpoReg[k];});   // campos internos (_cascata, _origem) não vão ao banco
     const res=await Promise.race([
-      fetch(SUPA_URL+'/rest/v1/registros',{method:'POST',headers,body:JSON.stringify(rec)}),
+      fetch(SUPA_URL+'/rest/v1/registros',{method:'POST',headers,body:JSON.stringify(corpoReg)}),
       new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),20000))
     ]);
     const text=await res.text();
@@ -2582,7 +2701,7 @@ async function _postRegistroRaw(rec){
     return{status:'erro'};
   }catch(e){
     console.error('Falha ao gravar registro:',e.message||e);
-    return{status:'erro'};
+    return{status:'erro',rede:true};
   }
 }
 
@@ -2723,7 +2842,7 @@ async function _salvarCore(){
     }
     saved=pr.status==='ok';
   }
-  if(!saved){pendQ.push(rec);LS.set('g_pend',pendQ);setSS('offline');}
+  if(!saved){pendQ.push(rec);if(!_pendSalvar()){pendQ.pop();toast('Sem espaço no aparelho para guardar o registro. Registro NÃO salvo.',true);const bX=document.getElementById('submit-btn');if(bX){bX.disabled=false;bX.textContent='Salvar registro';}return;}setSS('offline');}
   histCache.unshift(rec);if(histCache.length>200)histCache=histCache.slice(0,200);LS.set('g_hist',histCache);
   // Se retroativo, disparar cascata para corrigir os dias seguintes
   if(isOnline&&saved){
@@ -2779,12 +2898,14 @@ function renderChart(){
 }
 function renderHist(){
   const list=document.getElementById('historico-list');
-  if(!histCache.length&&!pendQ.length){list.innerHTML='<div class="history-empty">Nenhum registro ainda.</div>';return;}
+  if(!histCache.length&&!pendQ.length){list.innerHTML=conflitosHtml()+'<div class="history-empty">Nenhum registro ainda.</div>';return;}
   // Sub-tabs: Todos + each galpao
   const tabs=[{id:'todos',nome:'Todos'},...GALPOES.map(g=>({id:g.id,nome:g.nome.replace('Galpão ','G')}))];
   const loteTabs=lotesC.filter(l=>l.status==='ativo').map(l=>({id:'lote_'+l.id,nome:l.codigo||'L'+l.id,lote_id:l.id}));
   const activeHTab=window._histTab||'todos';
-  let html='<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:14px">';
+  let html=conflitosHtml();
+  if(!window._dadosOk&&window._snapHist){const em=window._snapEm?new Date(window._snapEm):null;html+='<div style="font-size:12px;font-family:var(--mono);color:var(--amber);background:var(--amber-pale);border-radius:10px;padding:8px 10px;margin-bottom:10px">Sem internet: mostrando os últimos '+(window._snapMeses||SNAP_MESES)+' meses guardados no aparelho'+(em?' (atualizado em '+em.toLocaleDateString('pt-BR')+' às '+em.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+')':'')+'. Você pode adicionar dias que faltam; editar e excluir só com internet.</div>';}
+  html+='<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:14px">';
   tabs.forEach(t=>{
     const active=activeHTab===t.id;
     html+='<button onclick="setHistTab(\''+t.id+'\')" style="padding:6px 10px;font-size:11px;font-family:var(--mono);border:1.5px solid '+(active?'var(--green)':'var(--border)')+';background:'+(active?'var(--green-pale)':'var(--card)')+';color:'+(active?'var(--green)':'var(--muted)')+';border-radius:8px;cursor:pointer">'+t.nome+'</button>';
@@ -5667,7 +5788,7 @@ function _semDadosHtml(){
   return '<div class="form-card" style="text-align:center;padding:26px 18px">'
     +'<div style="font-size:34px;margin-bottom:6px">'+(on?'⏳':'📡')+'</div>'
     +'<div style="font-weight:600;font-size:16px;margin-bottom:6px">'+(on?'Carregando dados…':'Esta tela precisa de internet')+'</div>'
-    +'<div style="font-size:13px;color:var(--muted);line-height:1.5;margin-bottom:14px">'+(on?'Os dados ainda não foram baixados. Toque em tentar novamente.':'Você abriu o programa sem conexão. Sem internet você pode usar <b>Postura › Registrar</b>: o lançamento fica guardado no aparelho e é enviado sozinho quando a internet voltar. As demais telas abrem assim que houver sinal.')+'</div>'
+    +'<div style="font-size:13px;color:var(--muted);line-height:1.5;margin-bottom:14px">'+(on?'Os dados ainda não foram baixados. Toque em tentar novamente.':'Você abriu o programa sem conexão. Sem internet você pode usar <b>Postura › Registrar</b>, <b>Postura › Histórico</b> (adicionar dias que faltam) e <b>Financeiro › Registrar Venda</b>: o lançamento fica guardado no aparelho e é enviado sozinho quando a internet voltar. As demais telas abrem assim que houver sinal.')+'</div>'
     +'<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">'
     +'<button class="g-btn" onclick="_recuperarDados()">Tentar novamente</button>'
     +'<button class="g-btn" onclick="setTab(\'postura\');renderPosturaTab(\'registrar\')">Ir para Postura › Registrar</button></div>'
@@ -5675,7 +5796,7 @@ function _semDadosHtml(){
     +'</div>';
 }
 function _gateAtualizar(tab){
-  const bloq=!window._dadosOk&&tab!=='postura'&&tab!=='configuracoes';
+  const bloq=!window._dadosOk&&tab!=='postura'&&tab!=='configuracoes'&&!(tab==='financeiro'&&window._snapRef);
   document.body.classList.toggle('sem-dados',bloq);
   const g=document.getElementById('offline-gate');
   if(g){g.style.display=bloq?'block':'none';if(bloq)g.innerHTML=_semDadosHtml();}
@@ -5818,7 +5939,9 @@ async function _offCardPreencher(){
   if(!document.getElementById('cfg-off-status'))return;
   st.innerHTML=pronto?'<span style="color:var(--green);font-weight:600">✓ Pronto: o programa abre sem internet neste aparelho</span>':'<span style="color:var(--amber)">'+motivo+'</span>';
   const n=_pendTotal();
-  if(pe)pe.innerHTML=n?'<span style="color:var(--amber)">'+n+' lançamento(s) guardado(s) aguardando envio</span>':'<span style="color:var(--muted)">Nenhum lançamento aguardando envio</span>';
+  if(pe&&conflitosQ.length)pe.innerHTML='<div style="color:var(--amber);margin-bottom:4px">'+conflitosQ.length+' registro(s) feito(s) sem internet aguardando sua decisão (Postura › Histórico)</div>';
+  if(pe&&conflitosQ.length){const x=document.createElement('div');x.innerHTML=n?'<span style="color:var(--amber)">'+n+' lançamento(s) guardado(s) aguardando envio</span>':'<span style="color:var(--muted)">Nenhum lançamento aguardando envio</span>';pe.appendChild(x);}
+  else if(pe)pe.innerHTML=n?'<span style="color:var(--amber)">'+n+' lançamento(s) guardado(s) aguardando envio</span>':'<span style="color:var(--muted)">Nenhum lançamento aguardando envio</span>';
   const bt=document.getElementById('cfg-off-instalar');
   if(bt)bt.onclick=async()=>{const ev=window._instalarEvt;if(!ev)return;try{ev.prompt();await ev.userChoice;}catch(e){}window._instalarEvt=null;renderConfiguracoes();};
 }
@@ -6069,7 +6192,7 @@ function renderPosturaTab(sub){
   const panel=document.getElementById('postura-subpanel');
   if(!panel)return;
   panel.innerHTML='';
-  if(!window._dadosOk&&sub!=='registrar'){panel.innerHTML=_semDadosHtml();return;}
+  if(!window._dadosOk&&sub!=='registrar'&&!(sub==='historico'&&window._snapHist)){panel.innerHTML=_semDadosHtml();return;}
   if(sub==='registrar')renderRegistrar(panel);
   if(sub==='historico'){panel.innerHTML='<div id="historico-list"></div>';renderHist();}
   if(sub==='galpoes'){panel.innerHTML='<div id="galpoes-list-view"></div><div id="galpao-detail-view" style="display:none"></div>';renderGTab();}
@@ -7995,6 +8118,7 @@ function renderFinanceiro(){
   ['registrar','vendas','clientes','fornecedores_fin','acertos'].forEach(id=>{
     const el=document.getElementById('fpanel-'+id);if(el)el.style.display=ft===id?'block':'none';
   });
+  if(!window._dadosOk&&ft!=='registrar'){const pn=document.getElementById('fpanel-'+ft);if(pn)pn.innerHTML=_semDadosHtml();return;}
   if(ft==='registrar')renderFormVenda();
   if(ft==='vendas')renderVendasLista();
   if(ft==='clientes')renderCadastroClientes();
@@ -8006,7 +8130,7 @@ function setFinTab(t){window._finTab=t;renderFinanceiro();}
 
 function renderFormVenda(){
   const el=document.getElementById('fpanel-registrar');if(!el)return;
-  el.innerHTML='';
+  el.innerHTML='<div id="ov-card">'+ovCardHtml()+'</div>';
   const card=document.createElement('div');card.className='form-card';
   card.innerHTML='<div class="form-card-title"><span class="dot" style="background:#52B788"></span>Nova venda</div>'
     +'<div class="field-group"><div class="field-label">Cliente</div><select class="field-input" id="v-cliente-id"><option value="">Selecione ou deixe em branco...</option>'+clientesC.map(cl=>'<option value="'+cl.id+'">'+cl.nome+'</option>').join('')+'</select></div>'
@@ -8285,6 +8409,226 @@ function renderProcedenciaSection(){
   });
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// VENDA SEM INTERNET
+// A venda é guardada no aparelho como um PACOTE único (venda + itens + empenhos + procedência + assinatura) com um identificador
+// (origem_offline_uid). Ao voltar a internet o pacote sobe em etapas, cada uma conferindo o que já existe no servidor, então
+// nunca duplica a venda mesmo que o sinal caia no meio. Venda pendente não entra em relatórios/estoque/centro de custo até subir.
+// SQL: vendas_offline/vendas_offline_1_coluna.sql (coluna vendas.origem_offline_uid + índice único).
+// ═══════════════════════════════════════════════════════════════════════════
+let _ovSql=LS.get('g_ovsql',null);
+let ovQ=LS.get('g_pend_vendas',[]);
+function ovQSalvar(){try{localStorage.setItem('g_pend_vendas',JSON.stringify(ovQ));return true;}catch(e){return false;}}
+async function _ovVerificar(){
+  try{
+    const r=await Promise.race([fetch(SUPA_URL+'/rest/v1/vendas?select=origem_offline_uid&limit=1',{headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY}}),new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),10000))]);
+    _ovSql=r.ok?true:(r.status===400||r.status===404?false:_ovSql);
+    LS.set('g_ovsql',_ovSql);
+  }catch(e){}
+  return _ovSql;
+}
+const _ovNovoUid=()=>'v'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+// Empenhos e procedência da tela de venda, no mesmo cálculo do salvamento online
+function _ovExtras(itemIdxPorRow,subtotalVenda,totalVenda){
+  const emp=[],proc=[];
+  (window._vendaRows||[]).forEach((r,i)=>{
+    if(!r||!r.empenhoId)return;
+    const idx=itemIdxPorRow[i];if(idx===undefined)return;
+    const e=entrepostoEmpenhoC.find(x=>_eqId(x.id,r.empenhoId));
+    const qLinha=parseFloat(document.getElementById('vqtd_'+i)?.value||0);
+    const fLinha=(r.unidade&&r.unidade.fator)||_fatorItemVenda(r.produto);
+    const qLinhaEmp=qLinha*fLinha/_fatorEmpUnid(e?e.unidade:'caixa');
+    const qVinc=Math.round(Math.min(r.empenhoQtd||qLinhaEmp,qLinhaEmp,e?empSaldo(e):qLinhaEmp)*10000)/10000;
+    if(qVinc>0)emp.push({empId:r.empenhoId,idx,qtd:qVinc,rot:e?(e.produto_nome||''):''});
+  });
+  Object.entries(window._vendaProc||{}).forEach(([i,entries])=>{
+    const ii=parseInt(i);const row=(window._vendaRows||[])[ii];
+    if(!row||!entries||!entries.length||itemIdxPorRow[ii]===undefined)return;
+    const unid=row.unidade||{id:'ovo',fator:1};
+    const qtdUnit=parseFloat(document.getElementById('vqtd_'+ii)?.value||0);
+    const vUnit=parseFloat(document.getElementById('vunit_'+ii)?.value||0);
+    const vDesc=parseFloat(document.getElementById('vdesc_'+ii)?.value||0);
+    const fatorGlobalV=subtotalVenda>0?totalVenda/subtotalVenda:1;
+    const valorTotal=_r2(qtdUnit*(vUnit-vDesc))*fatorGlobalV;
+    entries.forEach(en=>{
+      if(!(parseFloat(en.qtd)>0))return;
+      const pct=qtdUnit>0?parseFloat(en.qtd)/qtdUnit:0;
+      const lote=lotesC.find(l=>l.id===en.lote_id);
+      proc.push({idx:itemIdxPorRow[ii],lote_id:en.lote_id,lote_codigo:lote?.codigo||null,quantidade:en.qtd,unidade:unid.id,valor:parseFloat((valorTotal*pct).toFixed(2)),ovos_equivalentes:en.qtd*unid.fator});
+    });
+  });
+  return {emp,proc};
+}
+function _ovAplicarProvisorios(){
+  empenhoVinculosC=empenhoVinculosC.filter(v=>!v._ov);
+  ovQ.forEach(pk=>(pk.emp||[]).forEach((en,k)=>{if(!(pk.etapa&&pk.etapa.emp&&pk.etapa.emp[k]))empenhoVinculosC.push({id:'ov_'+pk.uid+'_'+k,empenho_id:en.empId,venda_id:null,quantidade:en.qtd,_ov:true,_ovUid:pk.uid});}));
+}
+// Guarda a venda da tela como pacote. ctx = dados já validados do salvarVenda
+function ovEnfileirar(ctx,motivo){
+  if(_ovSql!==true){
+    alert('Para vender sem internet é preciso rodar uma vez o arquivo vendas_offline_1_coluna.sql no Supabase (com internet) e abrir o programa de novo.\n\nA venda NÃO foi salva.');
+    return false;
+  }
+  const ex=_ovExtras(ctx.itemIdxPorRow,ctx.subtotalVenda,ctx.totalVenda);
+  const pk={uid:ctx.uid,criado_em:new Date().toISOString(),usuario:_usuarioNomeAtual(),
+    venda:{cliente:ctx.cliente,cliente_id:ctx.clienteId,data_venda:ctx.data,numero_venda:ctx.numero,obs:ctx.obs,valor_total:ctx.totalVenda,desconto_global:ctx.descontoGlobal||null},
+    itens:ctx.itens,emp:ex.emp,proc:ex.proc,assin:null,etapa:{vid:ctx.vid||null,itens:false,emp:{},proc:false,assin:false},erro:null,travado:false};
+  ovQ.push(pk);
+  if(!ovQSalvar()){ovQ.pop();alert('Sem espaço no aparelho para guardar a venda. Libere espaço ou tente com internet.\n\nA venda NÃO foi salva.');return false;}
+  _ovAplicarProvisorios();
+  setSS('offline');
+  toast(motivo||'Sem internet: venda guardada no aparelho. Ela será enviada quando a internet voltar.');
+  return pk;
+}
+async function ovEnviar(pk){
+  const e=pk.etapa;
+  const parar=(msg)=>{if(supa._ult&&supa._ult.rede){pk.erro=null;}else{pk.erro=msg+(supa._ult&&supa._ult.msg?': '+supa._ult.msg:'');pk.travado=true;}ovQSalvar();return false;};
+  // 1) a venda (confere pelo identificador antes de criar: nunca duplica)
+  if(!e.vid){
+    const ex=await supa.get('vendas?origem_offline_uid=eq.'+encodeURIComponent(pk.uid));
+    if(ex===null)return parar('Falha ao conferir a venda no servidor');
+    if(ex[0]){e.vid=ex[0].id;if(!vendasC.some(x=>_eqId(x.id,e.vid)))vendasC.unshift(ex[0]);}
+    else{
+      const r=await supa.post('vendas',{...pk.venda,valor_pago:0,status_pagamento:'nao_pago',origem_offline_uid:pk.uid});
+      if(r===null||!r[0])return parar('Não foi possível gravar a venda');
+      e.vid=r[0].id;vendasC.unshift(r[0]);
+    }
+    ovQSalvar();
+  }
+  // 2) itens
+  if(!e.itens){
+    const ja=await supa.get('venda_itens?venda_id=eq.'+e.vid+'&order=id.asc');
+    if(ja===null)return parar('Falha ao conferir os itens');
+    const lista=ja.slice();
+    for(let k=ja.length;k<pk.itens.length;k++){
+      const ir=await supa.post('venda_itens',{venda_id:e.vid,...pk.itens[k]});
+      if(!ir||!ir[0])return parar('Não foi possível gravar um item da venda');
+      lista.push(ir[0]);
+    }
+    vendasItensC=vendasItensC.filter(i=>!_eqId(i.venda_id,e.vid)).concat(lista);
+    e.itens=true;ovQSalvar();
+  }
+  // 3) empenhos (o saldo é conferido no servidor por vincularEmpenho)
+  empenhoVinculosC=empenhoVinculosC.filter(v=>!(v._ov&&v._ovUid===pk.uid));
+  const avisos=[];
+  if(pk.emp&&pk.emp.length){
+    const ja=await supa.get('empenho_vinculos?venda_id=eq.'+e.vid);
+    if(ja===null)return parar('Falha ao conferir os empenhos');
+    for(let k=0;k<pk.emp.length;k++){
+      if(e.emp[k])continue;
+      const en=pk.emp[k];
+      if(ja.some(v=>_eqId(v.empenho_id,en.empId)&&Number(v.item_idx)===en.idx)){e.emp[k]='ok';continue;}
+      const ok=await vincularEmpenho(en.empId,e.vid,en.idx,en.qtd);
+      if(ok){e.emp[k]='ok';}
+      else if(supa._ult&&supa._ult.rede){return parar('Sem conexão ao vincular empenho');}
+      else{e.emp[k]='falhou';avisos.push(en.rot||('empenho '+en.empId));}
+      ovQSalvar();
+    }
+  }
+  // 4) procedência de lote
+  if(!e.proc){
+    if(pk.proc&&pk.proc.length){
+      const ja=await supa.get('venda_procedencia?venda_id=eq.'+e.vid);
+      if(ja===null)return parar('Falha ao conferir a procedência');
+      const itensSrv=vendasItensC.filter(i=>_eqId(i.venda_id,e.vid)).sort((a,b)=>(a.id||0)-(b.id||0));
+      for(const pr of pk.proc){
+        const it=itensSrv[pr.idx];
+        if(ja.some(x=>_eqId(x.venda_item_id,it&&it.id)&&_eqId(x.lote_id,pr.lote_id)&&Math.abs((parseFloat(x.quantidade)||0)-(parseFloat(pr.quantidade)||0))<1e-6))continue;
+        const r=await supa.post('venda_procedencia',{venda_id:e.vid,venda_item_id:it?it.id:null,lote_id:pr.lote_id,lote_codigo:pr.lote_codigo,quantidade:pr.quantidade,unidade:pr.unidade,valor:pr.valor,ovos_equivalentes:pr.ovos_equivalentes});
+        if(r===null)return parar('Não foi possível gravar a procedência do lote '+(pr.lote_codigo||pr.lote_id));
+        if(r[0])vendaProcedenciaC.push(r[0]);
+      }
+    }
+    e.proc=true;ovQSalvar();
+  }
+  // 5) assinatura de retirada
+  if(pk.assin&&!e.assin){
+    const ja=await supa.get('venda_assinaturas?venda_id=eq.'+e.vid+'&cancelada=eq.false&select=id');
+    if(ja===null)return parar('Falha ao conferir a assinatura');
+    if(!ja.length){
+      const snap=assinSnapshot(e.vid);
+      const rec={uid:pk.uid,venda_id:e.vid,nome_recebedor:pk.assin.nome,documento_recebedor:pk.assin.doc||null,assinatura_png:pk.assin.png,resumo:snap,resumo_hash:snap?await assinHash(snap):null,
+        assinado_em:pk.assin.quando,coletado_por:pk.assin.por,dispositivo:pk.assin.disp||'',origem_offline:true,cancelada:false};
+      const r=await _postAssinatura(rec);
+      if(r.status==='ok')_assinRegistrarLocal(r.data);
+      else if(r.status==='rede')return parar('Sem conexão ao enviar a assinatura');
+      else if(r.status!=='conflito'){pk.erro='Assinatura não enviada: '+(r.msg||'erro');pk.travado=true;ovQSalvar();return false;}
+    }
+    e.assin=true;ovQSalvar();
+  }
+  ovQ=ovQ.filter(x=>x.uid!==pk.uid);ovQSalvar();
+  if(pk.assin){try{await carregarAssinaturas();}catch(x){}}
+  if(avisos.length)toast('Venda '+(pk.venda.numero_venda?'#'+pk.venda.numero_venda+' ':'')+'enviada, mas NÃO foi possível vincular: '+avisos.join(', ')+' (saldo insuficiente ou empenho alterado). Vincule em Editar venda.',true);
+  return true;
+}
+async function ovFlush(){
+  if(window._ovBusy||!ovQ.length||!navigator.onLine||!window._pesadosOk)return 0;
+  window._ovBusy=true;let n=0;
+  try{
+    for(const pk of [...ovQ]){
+      if(pk.travado)continue;
+      const ok=await ovEnviar(pk);
+      if(ok)n++;else if(supa._ult&&supa._ult.rede)break;
+    }
+  }finally{window._ovBusy=false;}
+  if(n){toast(n+' venda(s) feita(s) sem internet enviada(s)');_snapAgendar();}
+  ovCardAtualizar();
+  try{if(n&&window._activeTab==='financeiro'&&(window._finTab==='vendas')&&typeof renderVendasLista==='function')renderVendasLista();}catch(x){}
+  return n;
+}
+function ovTentarAgora(uid){const pk=ovQ.find(x=>x.uid===uid);if(!pk)return;pk.travado=false;pk.erro=null;ovQSalvar();ovCardAtualizar();ovFlush();}
+function ovDescartar(uid){
+  const pk=ovQ.find(x=>x.uid===uid);if(!pk)return;
+  if(pk.etapa&&pk.etapa.vid){alert('Esta venda já foi criada no servidor e está sendo concluída. Use "Tentar agora". Para apagar a venda, use Financeiro › Vendas.');return;}
+  if(!confirm('Descartar esta venda guardada no aparelho?\n\n'+(pk.venda.cliente||'Sem cliente')+' · R$ '+(Number(pk.venda.valor_total)||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'\n\nEla ainda NÃO foi enviada e será perdida.'))return;
+  ovQ=ovQ.filter(x=>x.uid!==uid);ovQSalvar();_ovAplicarProvisorios();ovCardAtualizar();toast('Venda descartada.');
+}
+function ovCardHtml(){
+  if(!ovQ.length)return '';
+  const online=navigator.onLine;
+  return '<div class="form-card" style="border:1.5px solid var(--amber);background:var(--amber-pale)">'
+    +'<div style="font-weight:600;color:var(--amber);margin-bottom:6px">Vendas aguardando envio ('+ovQ.length+')</div>'
+    +'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Guardadas neste aparelho. Só aparecem nos relatórios depois de enviadas. Não limpe os dados do navegador antes.</div>'
+    +ovQ.map(pk=>{
+      const est=pk.erro?'<span style="color:var(--red)">⚠ '+_acEsc(pk.erro)+'</span>':(pk.etapa&&pk.etapa.vid?'concluindo envio…':(online?'enviando em instantes…':'aguardando internet'));
+      return '<div style="background:var(--card);border-radius:10px;padding:10px;margin-bottom:8px;font-size:12px">'
+        +'<div style="display:flex;justify-content:space-between;gap:8px"><b>'+_acEsc(pk.venda.cliente||'Sem cliente')+'</b><span style="font-family:var(--mono)">R$ '+(Number(pk.venda.valor_total)||0).toLocaleString('pt-BR',{minimumFractionDigits:2})+'</span></div>'
+        +'<div style="font-family:var(--mono);color:var(--muted);margin:2px 0">'+fmtD(pk.venda.data_venda)+(pk.venda.numero_venda?' · #'+_acEsc(pk.venda.numero_venda):'')+' · '+pk.itens.length+' item(ns)'+(pk.assin?' · ✍ assinada':'')+'</div>'
+        +'<div style="margin-bottom:6px">'+est+'</div>'
+        +'<div style="display:flex;gap:6px;flex-wrap:wrap">'
+        +(!pk.assin?'<button class="g-btn" onclick="ovAssinarAbrir(\''+pk.uid+'\')">Coletar assinatura</button>':'')
+        +(online?'<button class="g-btn" onclick="ovTentarAgora(\''+pk.uid+'\')">Tentar agora</button>':'')
+        +'<button class="g-btn" style="background:var(--red-pale);color:var(--red)" onclick="ovDescartar(\''+pk.uid+'\')">Descartar</button></div></div>';
+    }).join('')+'</div>';
+}
+function ovCardAtualizar(){const el=document.getElementById('ov-card');if(el)el.innerHTML=ovCardHtml();}
+// Assinatura da venda guardada no aparelho (usa o mesmo quadro da assinatura normal)
+function ovAssinarAbrir(uid){
+  const pk=ovQ.find(x=>x.uid===uid);if(!pk)return;
+  if(_assinSql===false){alert('Falta rodar o SQL da assinatura (venda_assinaturas_1_criar.sql) no Supabase.');return;}
+  window._assinVenda='ov:'+uid;
+  const v=pk.venda;
+  const linhas=pk.itens.map(i=>{const u=_vendaUnidDoProduto(i.produto);return '<div style="display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px"><span>'+_acEsc(_vendaProdBase(i.produto))+'</span><span style="font-family:var(--mono);white-space:nowrap">'+_acEsc((Number(i.quantidade)||0).toLocaleString('pt-BR'))+' '+u.rot.toLowerCase()+((Number(i.quantidade)||0)===1?'':'s')+'</span></div>';}).join('');
+  document.getElementById('assin-resumo').innerHTML='<div style="font-size:12px;font-family:var(--mono);color:var(--muted);margin-bottom:6px">Venda'+(v.numero_venda?' #'+_acEsc(v.numero_venda):'')+' · '+fmtD(v.data_venda)+' · '+_acEsc(v.cliente||'')+'</div>'+linhas
+    +'<div style="display:flex;justify-content:space-between;padding:8px 0;font-weight:600;font-size:14px;font-family:var(--mono)"><span>Total</span><span>R$ '+(Number(v.valor_total)||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2})+'</span></div>'
+    +'<div style="font-size:12px;margin:2px 0 12px">Declaro que recebi as mercadorias descritas acima.</div>';
+  document.getElementById('assin-nome').value='';document.getElementById('assin-doc').value='';
+  const bt=document.getElementById('assin-confirmar');bt.disabled=false;bt.textContent='Confirmar assinatura';_assinBusy=false;
+  document.getElementById('modal-assinatura').classList.remove('hidden');
+  assinPadIniciar();
+}
+function ovAssinarConfirmar(){
+  const uid=String(window._assinVenda).slice(3);const pk=ovQ.find(x=>x.uid===uid);if(!pk){assinaturaFechar();return;}
+  const nome=document.getElementById('assin-nome').value.trim();
+  if(nome.length<3){toast('Informe o nome de quem está retirando',true);return;}
+  if(!assinPadValida()){toast('Peça ao cliente para assinar no quadro',true);return;}
+  pk.assin={nome,doc:document.getElementById('assin-doc').value.trim().slice(0,40)||null,png:_pad.cv.toDataURL('image/png'),quando:new Date().toISOString(),por:_usuarioNomeAtual(),disp:String(navigator.userAgent||'').slice(0,300)};
+  if(!ovQSalvar()){pk.assin=null;toast('Sem espaço no aparelho para guardar a assinatura.',true);return;}
+  window._assinVenda=null;closeModal('modal-assinatura');
+  toast(navigator.onLine?'Assinatura guardada junto com a venda.':'Assinatura guardada no aparelho junto com a venda.');
+  ovCardAtualizar();
+  if(navigator.onLine)ovFlush();
+}
 async function salvarVenda(){
   if(window._salvandoVenda)return;window._salvandoVenda=true;
   try{
@@ -8313,14 +8657,33 @@ async function salvarVenda(){
   const totalVenda=_r2(Math.max(0,subtotalVenda-descontoGlobal));
   if(!itens.length){toast('Adicione ao menos um produto',true);return;}
   let vid;
+  const ovUid=_ovNovoUid();
+  const ovCtx={uid:ovUid,cliente,clienteId:parseInt(clidSel)||null,data,numero,obs,itens,itemIdxPorRow,subtotalVenda,totalVenda,descontoGlobal};
+  const _ovFim=(pk)=>{   // venda guardada no aparelho: limpa a tela e já oferece a assinatura
+    window._vendaRows=[];window._vendaProc={};window._editVendaId=null;window._editVendaData=null;window._editVendaItens=null;
+    window._finTab='registrar';renderFinanceiro();
+    if(pk&&_assinSql!==false)setTimeout(()=>ovAssinarAbrir(pk.uid),250);
+  };
+  if(!navigator.onLine){const pk=ovEnfileirar(ovCtx);if(pk)_ovFim(pk);return;}
   {
-    const vRes=await supa.post('vendas',{cliente,cliente_id:parseInt(clidSel)||null,data_venda:data,numero_venda:numero,obs,valor_total:totalVenda,desconto_global:descontoGlobal||null,valor_pago:0,status_pagamento:'nao_pago'});
-    if(vRes===null)return;
+    const vRes=await supa.post('vendas',{cliente,cliente_id:parseInt(clidSel)||null,data_venda:data,numero_venda:numero,obs,valor_total:totalVenda,desconto_global:descontoGlobal||null,valor_pago:0,status_pagamento:'nao_pago',...(_ovSql===true?{origem_offline_uid:ovUid}:{})});
+    if(vRes===null){
+      // Sinal caiu antes de a venda ser confirmada: guarda como pacote (o identificador evita duplicar se ela já tiver chegado ao servidor)
+      if(supa._ult&&supa._ult.rede&&_ovSql===true){const pk=ovEnfileirar(ovCtx,'Sinal fraco: venda guardada no aparelho. Será enviada assim que a conexão voltar.');if(pk)_ovFim(pk);}
+      return;
+    }
     vid=vRes&&vRes[0]?vRes[0].id:null;
     if(vRes&&vRes[0])vendasC.unshift(vRes[0]);
     toast('Venda registrada!');
   }
-  if(vid){for(const item of itens){const ir=await supa.post('venda_itens',{venda_id:vid,...item});if(ir&&ir[0])vendasItensC.push(ir[0]);}}
+  if(vid){
+    let falhouRede=false;
+    for(const item of itens){const ir=await supa.post('venda_itens',{venda_id:vid,...item});if(ir&&ir[0])vendasItensC.push(ir[0]);else if(ir===null&&supa._ult&&supa._ult.rede){falhouRede=true;break;}}
+    if(falhouRede&&_ovSql===true){   // o sinal caiu no meio: o restante (itens que faltam, empenhos, procedência) sobe depois, sem duplicar
+      const pk=ovEnfileirar({...ovCtx,vid},'Sinal caiu durante o salvamento: o restante da venda foi guardado no aparelho e será concluído quando a conexão voltar.');
+      if(pk){vendasItensC=vendasItensC.filter(i=>!_eqId(i.venda_id,vid));_ovFim(pk);return;}
+    }
+  }
   // Vincular empenhos usados a esta venda (vínculo parcial: o saldo do empenho continua disponível)
   if(vid){
     let falhouVinc=0;
@@ -9225,6 +9588,7 @@ function assinaturaAbrir(vid){
 function assinaturaFechar(){if(_assinBusy)return;window._assinVenda=null;closeModal('modal-assinatura');}
 async function assinaturaConfirmar(){
   if(_assinBusy)return;
+  if(String(window._assinVenda||'').startsWith('ov:')){ovAssinarConfirmar();return;}
   const vid=window._assinVenda;const v=vendasC.find(x=>_eqId(x.id,vid));if(!v)return;
   const nome=document.getElementById('assin-nome').value.trim();
   if(nome.length<3){toast('Informe o nome de quem está retirando',true);return;}
@@ -10099,6 +10463,7 @@ async function deletarPagamento(p,vid,v){
 // EDITAR REGISTRO
 // =============================================
 function abrirEditRegistro(rid){
+  if(!isOnline){toast('Editar um registro precisa de internet. Sem internet só é possível adicionar dias que faltam.',true);return;}
   const r=histCache.find(x=>x.id===rid);if(!r)return;
   document.getElementById('edit-reg-id').value=rid;
   document.getElementById('edit-reg-pentes').value=r.total_pentes||0;
@@ -10141,6 +10506,24 @@ async function salvarEdicaoRegistro(){
   try{await _salvarEdicaoRegistroCore();}
   finally{window._salvandoEdicaoReg=false;if(bs)bs.disabled=false;}
 }
+function _histEnfileirarDia(o){
+  const g=GALPOES.find(x=>x.id===o.gid);const now=new Date();
+  const aves=avesReais[o.gid]||1,ovos=o.pentes*30;
+  const rec={id:Date.now(),created_at:now.toISOString(),data_registro:o.dr,
+    horario:now.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}),
+    colaborador:currentUser?(currentUser.adm?'ADM':currentUser.nome||''):'',
+    galpao_id:o.gid,galpao_nome:g?g.nome:o.gid,lote_id:o.loteId,aves_no_dia:aves,mortes:o.mortes,saida_abate:0,
+    aves_restantes:Math.max(0,aves-o.mortes),causa_morte:o.causa,total_pentes:o.pentes,total_ovos:ovos,
+    taxa_postura:parseFloat((ovos/aves*100).toFixed(1)),coletas:'[]',silos:'[]',tratos:'[]',obs:o.obs,
+    _cascata:true,_origem:'historico'};   // a contagem de aves dos dias seguintes é recalculada quando subir
+  pendQ.push(rec);
+  if(!_pendSalvar()){pendQ.pop();toast('Sem espaço no aparelho para guardar o registro. Libere espaço ou use com internet.',true);return;}
+  histCache.unshift(rec);
+  const h3=document.querySelector('#modal-edit-reg h3');if(h3)h3.textContent='Editar registro';
+  closeModal('modal-edit-reg');setSS('offline');
+  toast('Sem internet: registro guardado no aparelho. Será enviado quando a internet voltar.');
+  try{renderHist();}catch(e){}
+}
 async function _salvarEdicaoRegistroCore(){
   const ridRaw=document.getElementById('edit-reg-id').value;
   const pentes=parseInt(document.getElementById('edit-reg-pentes').value||0);
@@ -10165,6 +10548,11 @@ async function _salvarEdicaoRegistroCore(){
       const check=await supa.get('registros?galpao_id=eq.'+gid+'&data_registro=eq.'+encodeURIComponent(dr));
       if(check===null){toast('Não foi possível confirmar se já existe registro deste dia (falha de conexão). NÃO salvo — tente novamente.',true);return;}
       if(check.length)existente=check[0];
+    }
+    // Sem internet: só adiciona dia que ainda não tem registro; vai para a fila do aparelho e sobe quando a internet voltar
+    if(!isOnline){
+      if(existente){toast('Este dia já tem registro. Para alterar um registro existente, use o programa com internet.',true);return;}
+      _histEnfileirarDia({gid,dr,loteId,pentes,mortes,causa,obs});return;
     }
     // Já existe registro neste dia: ATUALIZA o registro existente (PATCH) em vez de apagar e recriar.
     // Assim o id é mantido, a baixa de abate (saida_abate) e as saidas_abate vinculadas continuam intactas,
@@ -10204,6 +10592,7 @@ async function _salvarEdicaoRegistroCore(){
       };
       const prN=await _postRegistro(newRec);
       if(prN.status==='conflito'){toast('Já existe um registro deste galpão neste dia — NÃO foi duplicado. Atualize a tela.',true);return;}
+      if(prN.status==='erro'&&prN.rede){_histEnfileirarDia({gid,dr,loteId,pentes,mortes,causa,obs});return;}   // sinal fraco: guarda no aparelho
       if(prN.status==='erro'){toast('Falha ao gravar o registro. Tente novamente.',true);return;}
       const res=prN.data;
       if(res&&res[0]){histCache.unshift(res[0]);LS.set('g_hist',histCache);}
@@ -10715,6 +11104,7 @@ async function deletarProduto(pid){
 }
 
 async function deletarRegistro(rid){
+  if(!isOnline){toast('Excluir um registro precisa de internet.',true);return;}
   const r=histCache.find(x=>x.id===rid);
   if(r&&parseFloat(r.saida_abate||0)>0){
     toast('Este dia tem uma saída para abate registrada ('+parseFloat(r.saida_abate).toLocaleString('pt-BR')+' aves). Exclua ou edite a saída primeiro, em "Saídas para abate" na tela do lote, antes de excluir o registro — senão a baixa das aves se perde.',true);
@@ -15222,7 +15612,7 @@ function _vendaVinculosExcedem(vid,novosItens){
 // ── Vinculos ─────────────────────────────────────────────────────────────
 function empVinculosEfetivos(emp){
   if(!emp)return[];
-  const rows=empenhoVinculosC.filter(v=>_eqId(v.empenho_id,emp.id)&&vendasC.some(x=>_eqId(x.id,v.venda_id)));
+  const rows=empenhoVinculosC.filter(v=>_eqId(v.empenho_id,emp.id)&&(v._ov||vendasC.some(x=>_eqId(x.id,v.venda_id))));
   if(rows.length)return rows;
   if(emp.venda_id&&vendasC.some(x=>_eqId(x.id,emp.venda_id)))
     return[{_legado:true,id:null,empenho_id:emp.id,venda_id:emp.venda_id,item_idx:null,venda_item_id:null,quantidade:parseFloat(emp.quantidade)||0}];
